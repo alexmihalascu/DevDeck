@@ -317,7 +317,7 @@ const SECTIONS: { id: SettingsSection; label: string; icon: string; group: strin
 const ITEMS: { id: string; section: SettingsSection; title: string; desc: string; local?: boolean }[] = [
   { id: 'theme', section: 'general', title: 'Theme', desc: 'Follow Windows, or stay light or dark.' },
   { id: 'notify', section: 'general', title: 'Crash notifications', desc: 'A Windows notification when a script or service crashes while Devdeck is in the background.' },
-  { id: 'autostart', section: 'general', title: 'Start Devdeck with Windows', desc: 'Runs in the background after you sign in to Windows, no window. Projects and services set to auto-start come up with it.', local: true },
+  { id: 'autostart', section: 'general', title: 'Start Devdeck at login', desc: 'Runs in the background after you sign in, no window. Projects and services set to auto-start come up with it.', local: true },
   { id: 'resume', section: 'general', title: 'Restore what was running', desc: "After a restart, Devdeck brings back the scripts that were running and that you hadn't stopped, with the services they need. To start Devdeck before sign-in, run npm run boot-task once.", local: true },
   { id: 'remote-shell', section: 'general', title: 'Shells from other devices', desc: 'Lets devices signed in from other PCs open terminals, type into them, edit services and use phpMyAdmin. Off keeps this PC safe if an account is stolen.', local: true },
   { id: 'deploy-notify', section: 'general', title: 'Deploy notifications', desc: 'Posts a message to a Slack or Discord webhook URL when a deploy finishes or fails.', local: true },
@@ -385,7 +385,7 @@ function settingsPage(section: SettingsSection): string {
     const opt = (t: string, icon: string, label: string) => `<button aria-pressed="${theme === t}" data-act="set-theme" data-theme="${t}"><i class="ph ${icon}"></i>${label}</button>`;
     return group('Appearance', row('theme', `<div class="seg-ctl" role="group" aria-label="Theme">${opt('system', 'ph-monitor', 'System')}${opt('light', 'ph-sun', 'Light')}${opt('dark', 'ph-moon', 'Dark')}</div>`))
       + group('Notifications', row('notify', switchCtl(state.notify, 'notify', 'Crash notifications')))
-      + (me.local ? group('This PC', row('autostart', switchCtl(!!me.autostart, 'autostart-toggle', 'Start Devdeck with Windows'))
+      + (me.local ? group('This PC', row('autostart', switchCtl(!!me.autostart, 'autostart-toggle', 'Start Devdeck at login'))
         + row('resume', switchCtl(!!state.config.resumeRunning, 'resume-toggle', 'Restore what was running'))
         + row('deploy-notify', `<button class="btn sm" data-act="deploy-notify"><i class="ph ph-bell"></i>${state.config.deploy.notify ? 'Change' : 'Set up'}</button>`)
         + row('remote-shell', switchCtl(!!state.config.allowRemoteShell, 'remote-shell-toggle', 'Shells from other devices'))

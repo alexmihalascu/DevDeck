@@ -100,3 +100,11 @@ function patchNode(cur: Node, n: Node) {
 
 /** Read a data-* attribute from the nearest element that has it. */
 export const dataOf = (el: Element, key: string) => (el.closest(`[data-${key}]`) as HTMLElement | null)?.dataset[key.replace(/-(\w)/g, (_, c: string) => c.toUpperCase())];
+
+// Host-only buttons are only shown on the PC that runs Devdeck, so this browser's OS is the host's OS.
+const platform = navigator.platform || '';
+export const OS_NAMES = platform.startsWith('Mac')
+  ? { files: 'Finder', terminal: 'Terminal' }
+  : platform.startsWith('Win')
+    ? { files: 'Explorer', terminal: 'Windows Terminal' }
+    : { files: 'the file manager', terminal: 'the terminal' };

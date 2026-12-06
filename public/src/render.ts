@@ -1,6 +1,6 @@
 // Draws the sidebar, toolbar, tabs and whichever page is active. Pages that own inputs (git, env) redraw themselves.
 import type { Project } from '../../types.ts';
-import { $, esc, morph } from './util.ts';
+import { $, esc, morph, OS_NAMES } from './util.ts';
 import {
   state, SERVICES, PROJECT_FILTERS, termsOf, statusOf, projectOf, portOwner, serviceTerm, serviceState, visibleProjects, projectSub,
   since, uptime, statChip, statText, portLink, avatar, gitLine,
@@ -89,8 +89,8 @@ function toolbarBody(project: Project | undefined, grid: boolean) {
     <button class="btn btn-primary" data-act="start-all" data-pid="${esc(p.id)}" ${p.apps.some((a) => a.autostart) ? '' : 'disabled title="Star a script first"'}><i class="ph-fill ph-play"></i>Start all</button>
     <button class="btn" data-act="stop-all" data-pid="${esc(p.id)}"><i class="ph ph-stop"></i>Stop all</button>
     <button class="icon-btn host-only" data-act="open" data-with="code" data-path="${esc(p.path)}" title="Open in VS Code" aria-label="Open in VS Code"><i class="ph ph-code"></i></button>
-    <button class="icon-btn host-only" data-act="open" data-with="explorer" data-path="${esc(p.path)}" title="Open in Explorer" aria-label="Open in Explorer"><i class="ph ph-folder-open"></i></button>
-    <button class="icon-btn host-only" data-act="open-wt" data-pid="${esc(p.id)}" title="Open starred scripts in Windows Terminal" aria-label="Open starred scripts in Windows Terminal"><i class="ph ph-arrow-square-out"></i></button>
+    <button class="icon-btn host-only" data-act="open" data-with="explorer" data-path="${esc(p.path)}" title="Open in ${OS_NAMES.files}" aria-label="Open in ${OS_NAMES.files}"><i class="ph ph-folder-open"></i></button>
+    <button class="icon-btn host-only" data-act="open-wt" data-pid="${esc(p.id)}" title="Open starred scripts in ${OS_NAMES.terminal}" aria-label="Open starred scripts in ${OS_NAMES.terminal}"><i class="ph ph-arrow-square-out"></i></button>
     <button class="icon-btn" data-act="hide" data-pid="${esc(p.id)}" title="${p.hidden ? 'Unhide project' : 'Hide project'}" aria-label="${p.hidden ? 'Unhide project' : 'Hide project'}"><i class="ph ${p.hidden ? 'ph-eye' : 'ph-eye-slash'}"></i></button>
     <button class="icon-btn" data-act="project-remove" data-pid="${esc(p.id)}" aria-label="Remove ${esc(p.name)} from Devdeck" title="Remove project from Devdeck (files on disk are kept)"><i class="ph ph-trash"></i></button>
     ${termsOf((m) => m.projectId === p.id).length > 1 ? viewToggle(grid) : ''}`;

@@ -136,9 +136,9 @@ function bootBlock(p: Project): string {
         : `<label class="check" title="Started first (if it isn't running) and waited for"><input type="checkbox" data-proj-service="${esc(svc.id)}" ${uses.has(svc.id) ? 'checked' : ''}> ${esc(svc.name)}</label>`).join('')}` : ''}
     </div>
     <p class="muted small boot-note">${plan.length ? `Order: ${plan.map(esc).join(' → ')}.` : 'Pick a script above to start something.'}
-      ${win === null ? 'Devdeck itself starts with Windows only from the host PC\'s settings.'
+      ${win === null ? 'Devdeck itself starts at login only from the host PC\'s settings.'
         : win ? 'Devdeck starts when you sign in to Windows, so this runs after every restart.'
-        : 'Devdeck does not start with Windows yet: <button class="link-btn" data-act="autostart-toggle">turn it on</button>.'}</p>
+        : 'Devdeck does not start at login yet: <button class="link-btn" data-act="autostart-toggle">turn it on</button>.'}</p>
   </section>`;
 }
 
