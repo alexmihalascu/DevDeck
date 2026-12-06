@@ -8,7 +8,7 @@ import { addTerm, removeTerm, focusTerm, queueFit, runScript, openShell } from '
 import { chartHover, pushStats } from './charts.ts';
 import { loadDb, loadDeploys, loadRequirements } from './views/pages.ts';
 import {
-  applyTheme, nextTheme, crashed, toggleNotify, renderNotify, openImport, openServiceDialog, openLog, loadLog, stopLogFollow,
+  applyTheme, nextTheme, crashed, toggleNotify, renderNotify, openImport, openServiceDialog, applyServiceTemplate, openLog, loadLog, stopLogFollow,
   loadGit, gitSelect, gitRun, gitCommit, drawGit, loadEnv, saveEnv, drawEnv, openSettings, loadSettings, drawSettings,
   openPalette, filterPalette, paletteKey, runPalette, ask, initAsk, settingsGo, settingsSearchKey,
 } from './views/panels.ts';
@@ -414,6 +414,7 @@ form('#import-form').addEventListener('submit', async (e) => {
     render();
   } catch (err) { $('#import-error').textContent = (err as Error).message; }
 });
+$('#svc-template').addEventListener('change', (e) => applyServiceTemplate((e.target as HTMLSelectElement).value));
 form('#service-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const f = e.target as HTMLFormElement;

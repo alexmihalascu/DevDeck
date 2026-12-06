@@ -6,7 +6,7 @@ A local control panel for your dev projects on Windows, macOS and Linux. Point i
 - **Projects:** scripts as buttons, real terminals in the browser (your shell via a pty + xterm.js: PowerShell on Windows, `$SHELL` on macOS/Linux), tabs or side by side, Start all / Stop all.
 - **Requirements:** per project checklist (Node version, installed dependencies, needed services, `.env` vs `.env.example`, database) with one-click fixes.
 - **Usage:** CPU and memory charts for the whole PC and per project, uptime and a sparkline for every process.
-- **Services:** MySQL / Apache (phpMyAdmin) / any command, with port health, uptime even when started elsewhere, log viewer, Docker containers.
+- **Services:** MySQL / Apache (phpMyAdmin) / any command, with port health, uptime even when started elsewhere, log viewer, Docker containers. "Add service" has templates for PostgreSQL, Redis, MariaDB and MongoDB in Docker: a random password, a port published on 127.0.0.1 only and a named volume for the data (needs Docker running). The password is part of the start command stored in `config.json`, so these are for development databases.
 - **Databases:** list, backup, restore (with an automatic safety copy), scheduled backups, backup before `git pull`.
 - **Git:** changes with diffs, commit selected files, history, fetch / pull / push.
 - **Deploy:** one button (or a push webhook) pulls, backs up the database, reinstalls when dependencies changed, runs an optional build script and restarts what was running. Every deploy keeps its log and can be rolled back. "Clone from a git address" adds a repository under `data/apps`. A Slack or Discord URL gets a message when a deploy ends.

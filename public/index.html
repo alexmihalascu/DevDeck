@@ -93,6 +93,11 @@
       <h2 id="service-title">Add service</h2>
       <p class="muted">Any long-running command. It runs in PowerShell, so <span class="mono">&amp; 'C:\path\app.exe' --flag</span> works.</p>
       <input type="hidden" name="id">
+      <div id="svc-template-row">
+        <label for="svc-template">Start from a template <span class="muted">(needs Docker)</span></label>
+        <select id="svc-template" class="field"></select>
+        <p class="muted small mono" id="svc-hint"></p>
+      </div>
       <label for="svc-name">Name</label>
       <input id="svc-name" name="name" class="field" placeholder="MySQL" required>
       <label for="svc-cmd">Start command</label>

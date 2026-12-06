@@ -5,6 +5,7 @@ import { api, send } from '../net.ts';
 import { state, persist, SERVICES, projectOf, serviceState, emptyState, skeletonRows } from '../state.ts';
 import { render } from '../render.ts';
 import { focusTerm, runScript, xtermTheme } from '../terminals.ts';
+import { SERVICE_TEMPLATES, fillTemplate } from '../templates.ts';
 
 const input = (sel: string) => $<HTMLInputElement>(sel);
 
@@ -105,9 +106,21 @@ export function openServiceDialog(svc?: Service) {
   for (const k of ['id', 'name', 'cmd', 'stopCmd', 'cwd', 'port', 'url'] as const) el(k).value = String(svc?.[k] ?? '');
   el('autostart').checked = !!svc?.autostart;
   el('logs').value = (svc?.logs || []).join('\n');
+  // Templates only when adding: they fill the fields below with a Docker command and a new password.
+  $('#svc-template-row').hidden = !!svc;
+  $('#svc-template').innerHTML = `<option value="">Custom command</option>${Object.entries(SERVICE_TEMPLATES).map(([k, t]) => `<option value="${k}">${esc(t.label)}</option>`).join('')}`;
+  $('#svc-hint').textContent = '';
   $('#service-title').textContent = svc ? `Edit ${svc.name}` : 'Add service';
   $('#service-error').textContent = '';
   $<HTMLDialogElement>('#service-dialog').showModal();
+}
+
+export function applyServiceTemplate(key: string) {
+  const t = fillTemplate(key);
+  if (!t) { $('#svc-hint').textContent = ''; return; }
+  const f = $<HTMLFormElement>('#service-form');
+  for (const k of ['name', 'cmd', 'stopCmd', 'port'] as const) (f.elements.namedItem(k) as HTMLInputElement).value = t[k];
+  $('#svc-hint').textContent = state.docker.available ? t.hint : `Docker was not found on this PC. ${t.hint}`;
 }
 
 // ---------- log viewer (files and docker containers) ----------
