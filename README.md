@@ -63,10 +63,27 @@ MySQL from XAMPP on macOS/Linux is usually owned by root; Devdeck starts `mysqld
 
 Everything Devdeck stores (config, accounts, backups) lives in `data/`, which is not part of the repository. On macOS/Linux `devdeck.db` and `config.json` are created with owner-only (0600) permissions.
 
+## HTTPS on your own network
+
+For a PC with a fixed IP, make a certificate for that address with [mkcert](https://github.com/FiloSottile/mkcert):
+
+```sh
+mkcert -install
+mkcert -cert-file devdeck.pem -key-file devdeck-key.pem 192.168.0.10 localhost
+```
+
+Then add the paths to `data/config.json` (use your own IP, and put every address you open Devdeck by in the certificate) and restart:
+
+```json
+"tls": { "cert": "C:/certs/devdeck.pem", "key": "C:/certs/devdeck-key.pem" }
+```
+
+Devdeck then serves `https://192.168.0.10:4321` only; a path it cannot read stops the start instead of falling back to HTTP. Each other device has to trust the mkcert root once: copy `rootCA.pem` (folder from `mkcert -CAROOT`) and install it as a trusted certificate (macOS Keychain, Windows "Trusted Root", iPhone: install the profile, then Settings, General, About, Certificate Trust Settings; Android: Install CA certificate). Keep `rootCA-key.pem` private. GitHub cannot call a webhook signed by your own CA: use a tunnel or Tailscale for those, or a public certificate.
+
 ## Security notes
 
 The server can run commands on your PC, so every request needs a session; it checks the Host and Origin headers,
-rate-limits sign-in and keeps only hashes of passwords and session tokens. Traffic is plain HTTP: use network access only on a network you trust, or put Devdeck behind an HTTPS proxy (the session cookie then gets the Secure flag). Shells, service commands and phpMyAdmin are refused from other devices unless the host PC sets `allowRemoteShell` to true in config.json.
+rate-limits sign-in and keeps only hashes of passwords and session tokens. Traffic is plain HTTP unless you turn on HTTPS (below): use network access only on a network you trust, or serve it over HTTPS (the session cookie then gets the Secure flag). Shells, service commands and phpMyAdmin are refused from other devices unless the host PC sets `allowRemoteShell` to true in config.json.
 
 API tokens are stored as hashes and shown once. They carry the permissions of the account that made them, limited to starting, listing and rolling back deploys (which run `git pull`, `npm install` and your build script), so treat one like a password and delete it from Settings when it leaks.
 

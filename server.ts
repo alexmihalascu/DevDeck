@@ -1,5 +1,6 @@
 // HTTP + WebSocket: login gate, REST API, static files (browser TypeScript is type-stripped on the fly).
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -79,7 +80,14 @@ const hostOk = (host = '') => {
   const name = host.slice(0, i).toLowerCase();
   return name === 'localhost' || name === '127.0.0.1' || name === '[::1]' || name === os.hostname().toLowerCase() || lanAddresses().includes(name);
 };
-const sameOrigin = (req: IncomingMessage) => req.headers.origin === `http://${req.headers.host}`;
+// HTTPS only when the host PC points config.json "tls" at a certificate and key. A bad path stops the start: never fall back to plain HTTP silently.
+const tls = (() => {
+  if (!config.tls) return null;
+  try { return { cert: fs.readFileSync(config.tls.cert), key: fs.readFileSync(config.tls.key) }; }
+  catch (e) { console.error(`tls: cannot read the certificate or key (${(e as Error).message}). Fix "tls" in config.json or remove it.`); process.exit(1); }
+})();
+const SCHEME = tls ? 'https' : 'http';
+const sameOrigin = (req: IncomingMessage) => req.headers.origin === `${isSecure(req) ? 'https' : 'http'}://${req.headers.host}`;
 
 // ---------- static files ----------
 const STATIC: Record<string, string> = {
@@ -157,7 +165,7 @@ function tail(file: string, bytes = 96_000) {
 }
 
 // ---------- start with the user's session (Windows Startup, macOS LaunchAgent, Linux autostart); platform.ts has the files ----------
-const LAUNCH: LaunchCtx = { node: process.execPath, root: ROOT, data: DATA, port: PORT };
+const LAUNCH: LaunchCtx = { node: process.execPath, root: ROOT, data: DATA, port: PORT, scheme: SCHEME };
 // An existing entry from an older Devdeck (or another node/folder) is rewritten to the current one.
 if (process.env.DEVDECK_AUTOSTART !== '0') syncAutostart(LAUNCH);
 
@@ -470,7 +478,7 @@ const api: Record<string, Route> = {
     const id = str(projectId);
     if (!config.projects.some((p) => p.id === id)) throw fail('Unknown project', 404);
     const hook = `/hooks/deploy/${encodeURIComponent(id)}`;
-    return { secret: deploys.secret(id, !!rotate), urls: lanAddresses().map((a) => `http://${a}:${PORT}${hook}`) };
+    return { secret: deploys.secret(id, !!rotate), urls: lanAddresses().map((a) => `${SCHEME}://${a}:${PORT}${hook}`) };
   },
   // Which npm script a deploy runs after the code changed: one that really exists in the project, or empty for none.
   'POST /api/deploy/build': ({ projectId, script }) => {
@@ -642,7 +650,7 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
     return send(res, 200, {
       local, user: session.user, userId: session.userId, hasUsers: auth.hasUsers(),
       mfa: !!auth.users().find((u) => u.id === session.userId)?.totp_enabled,
-      urls: lanAddresses().map((a) => `http://${a}:${PORT}`), hostname: os.hostname(), autostart: local ? autostartEnabled(LAUNCH) : null,
+      urls: lanAddresses().map((a) => `${SCHEME}://${a}:${PORT}`), https: !!tls, hostname: os.hostname(), autostart: local ? autostartEnabled(LAUNCH) : null,
     });
   }
   if (!local && LOCAL_ONLY.has(key)) return send(res, 403, { error: 'Only available on the host PC.' });
@@ -665,7 +673,8 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
   }
 }
 
-const server = http.createServer((req, res) => { onRequest(req, res).catch((e) => { if (!res.headersSent) send(res, (e as HttpError).status || 500, { error: (e as Error).message }); }); });
+const handler = (req: IncomingMessage, res: ServerResponse) => { onRequest(req, res).catch((e) => { if (!res.headersSent) send(res, (e as HttpError).status || 500, { error: (e as Error).message }); }); };
+const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
 
 const socketSessions = new Map<WebSocket, IncomingMessage>();
 function disconnectRevokedSessions() {
@@ -719,7 +728,7 @@ refreshGit();
 refreshDocker();
 
 server.on('error', (e: NodeJS.ErrnoException) => {
-  if (e.code === 'EADDRINUSE') { console.log(`Devdeck is already running: http://localhost:${PORT}`); process.exit(0); }
+  if (e.code === 'EADDRINUSE') { console.log(`Devdeck is already running: ${SCHEME}://localhost:${PORT}`); process.exit(0); }
   throw e;
 });
-server.listen(PORT, HOST, () => console.log(`Devdeck: http://localhost:${PORT}  (network: ${lanAddresses().map((a) => `http://${a}:${PORT}`).join(', ')})`));
+server.listen(PORT, HOST, () => console.log(`Devdeck: ${SCHEME}://localhost:${PORT}  (network: ${lanAddresses().map((a) => `${SCHEME}://${a}:${PORT}`).join(', ')})`));

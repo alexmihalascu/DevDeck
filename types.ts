@@ -70,6 +70,8 @@ export interface Config {
   resumeRunning?: boolean;
   /** Let sessions from other PCs open shells, type into them, edit services and use phpMyAdmin. Off unless the host PC turns it on. */
   allowRemoteShell?: boolean;
+  /** HTTPS: paths to a PEM certificate and key, set by hand in config.json. Without it Devdeck speaks plain HTTP. */
+  tls?: { cert: string; key: string };
   resume?: { appId: string; script: string }[];
   /** Push webhook: one HMAC secret per project id (GitHub style), and an optional URL told how every deploy ended. */
   deploy?: { secrets: Record<string, string>; notifyUrl?: string; build?: Record<string, string> };
@@ -132,6 +134,8 @@ export interface Me {
   user: string | null;
   userId: number | null;
   hasUsers: boolean;
+  /** The server speaks HTTPS (config.json "tls"). */
+  https?: boolean;
   mfa: boolean | null;
   urls: string[];
   hostname: string;

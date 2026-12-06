@@ -409,7 +409,7 @@ function settingsPage(section: SettingsSection): string {
     return group('Access from other PCs', row('urls', '', { body: urls.length
       ? `<div class="url-rows">${urls.map((u) => `<div class="url-row"><code>${esc(u)}</code><button class="icon-btn sm" data-act="copy" data-text="${esc(u)}" title="Copy address" aria-label="Copy address"><i class="ph ph-copy"></i></button></div>`).join('')}</div>`
       : '<p class="muted small">No network address found. Is this PC on a network?</p>' })
-      + row('http', '', { title: `<i class="ph-fill ph-warning warn-ink"></i>${esc(item('http').title)}` }));
+      + (me.https ? '' : row('http', '', { title: `<i class="ph-fill ph-warning warn-ink"></i>${esc(item('http').title)}` })));
   }
   if (section === 'accounts') {
     const mfa = s.mfa;

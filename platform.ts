@@ -266,7 +266,7 @@ export function openTerminal(name: string, tabs: Tab[]) {
 }
 
 // ---------- start Devdeck with the user's session, desktop shortcut ----------
-export interface LaunchCtx { node: string; root: string; data: string; port: number }
+export interface LaunchCtx { node: string; root: string; data: string; port: number; scheme?: "http" | "https" }
 const NODE_ARGS = ['--disable-warning=ExperimentalWarning', 'server.ts'];
 
 /** Starts Devdeck detached (a second copy exits on its own); optionally opens the browser. VBScript on Windows, sh elsewhere. */
@@ -277,13 +277,13 @@ export function launcherScript(ctx: LaunchCtx, openBrowser: boolean, platform: P
       'Set sh = CreateObject("WScript.Shell")',
       `sh.CurrentDirectory = "${q(ctx.root)}"`,
       `sh.Run """${q(ctx.node)}"" ${NODE_ARGS.join(' ')}", 0, False`,
-      ...(openBrowser ? ['WScript.Sleep 1500', `sh.Run "http://localhost:${ctx.port}"`] : []),
+      ...(openBrowser ? ['WScript.Sleep 1500', `sh.Run "${ctx.scheme ?? 'http'}://localhost:${ctx.port}"`] : []),
     ].join('\r\n');
   }
   const open = platform === 'darwin' ? 'open' : 'xdg-open';
   return ['#!/bin/sh', `cd ${quoteArg(ctx.root, platform)} || exit 1`,
     `nohup ${quoteArg(ctx.node, platform)} ${NODE_ARGS.join(' ')} >/dev/null 2>&1 &`,
-    ...(openBrowser ? ['sleep 2', `${open} http://localhost:${ctx.port} >/dev/null 2>&1`] : []), ''].join('\n');
+    ...(openBrowser ? ['sleep 2', `${open} ${ctx.scheme ?? 'http'}://localhost:${ctx.port} >/dev/null 2>&1`] : []), ''].join('\n');
 }
 
 const xml = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c] as string);
