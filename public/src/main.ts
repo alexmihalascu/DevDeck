@@ -1,8 +1,8 @@
 // Entry point: boot, live messages from the server, and every click/keyboard action.
 import type { History, PublicConfig, ServerMsg } from '../../types.ts';
-import { $, dataOf, fmtDur, toast } from './util.ts';
+import { $, dataOf, esc, fmtDur, toast } from './util.ts';
 import { api, connect, send } from './net.ts';
-import { state, persist, SERVICES, PROJECT_FILTERS, toggleFavorite, serviceUrl, type ProjectFilter } from './state.ts';
+import { state, persist, emptyState, SERVICES, PROJECT_FILTERS, toggleFavorite, serviceUrl, type ProjectFilter } from './state.ts';
 import { render, drawStats } from './render.ts';
 import { addTerm, removeTerm, focusTerm, queueFit, runScript, openShell } from './terminals.ts';
 import { chartHover, pushStats } from './charts.ts';
@@ -14,6 +14,8 @@ import {
 } from './views/panels.ts';
 
 // ---------- live updates ----------
+let seenInit = false;
+const loadConfig = () => api<PublicConfig>('GET', '/api/config').then((c) => { state.config = c; render(); }).catch(() => {});
 function onMessage(msg: ServerMsg) {
   switch (msg.t) {
     case 'error': toast(msg.message, true); return;
@@ -22,12 +24,20 @@ function onMessage(msg: ServerMsg) {
       Object.assign(state, { stats: msg.stats, machine: msg.machine });
       pushStats(msg.at);
       return drawStats();
-    case 'config': api<PublicConfig>('GET', '/api/config').then((c) => { state.config = c; render(); }); return;
-    case 'init':
-      for (const id of [...state.terms.keys()]) removeTerm(id);
-      for (const t of msg.terms) addTerm(t, t.buf);
+    case 'config': loadConfig(); return;
+    case 'init': {
+      // On a reconnect keep the xterm instances and just replay the server's buffer into them.
+      const ids = new Set(msg.terms.map((t) => t.id));
+      for (const id of [...state.terms.keys()]) if (!ids.has(id)) removeTerm(id);
+      for (const t of msg.terms) {
+        const cur = state.terms.get(t.id);
+        if (cur) { cur.meta = t; cur.term.reset(); cur.term.write(t.buf); } else addTerm(t, t.buf);
+      }
+      if (seenInit) { loadConfig(); api<History>('GET', '/api/stats/history').then((h) => { state.history = h; }).catch(() => {}); }
+      seenInit = true;
       Object.assign(state, { health: msg.health, git: msg.git, docker: msg.docker, stats: msg.stats, machine: msg.machine });
       break;
+    }
     case 'docker': state.docker = msg.docker; break;
     case 'git': {
       state.git = msg.git;
@@ -238,6 +248,7 @@ const actions: Record<string, Handler> = {
   'close-settings': () => $<HTMLDialogElement>('#settings').close(),
   logout: async () => { await api('POST', '/api/logout'); location.href = '/login.html'; },
   'resume-toggle': async () => { state.config = await api('POST', '/api/resume', { enabled: !state.config.resumeRunning }); render(); drawSettings(); },
+  'remote-shell-toggle': async () => { state.config = await api('POST', '/api/remote-shell', { enabled: !state.config.allowRemoteShell }); render(); drawSettings(); },
   'autostart-toggle': async () => { await api('POST', '/api/autostart', { enabled: !state.me.autostart }); await loadSettings(); },
   shortcut: async () => toast(`Shortcut created: ${(await api('POST', '/api/shortcut')).path}`),
   'user-create': async () => {
@@ -252,13 +263,15 @@ const actions: Record<string, Handler> = {
     await loadSettings();
   },
   'user-password': async (b) => {
+    const own = Number(b.dataset.uid) === state.me.userId;
     const r = await ask({ title: `New password for ${b.dataset.name}`, text: 'Every device signed in with this account is signed out.', ok: 'Change password', fields: [
+      ...(own ? [{ name: 'current', label: 'Current password', type: 'password' as const }] : []),
       { name: 'password', label: 'New password', type: 'password', min: 8, hint: 'At least 8 characters.' },
     ] });
     if (!r) return;
-    await api('POST', '/api/users/password', { id: b.dataset.uid, password: r.password });
+    await api('POST', '/api/users/password', { id: b.dataset.uid, password: r.password, current: r.current });
     toast('Password changed.');
-    if (Number(b.dataset.uid) === state.me.userId) location.href = '/login.html'; else await loadSettings();
+    if (own) location.href = '/login.html'; else await loadSettings();
   },
   'mfa-start': async (b) => {
     const r = await api('POST', '/api/users/mfa/start', { id: b.dataset.uid });
@@ -325,7 +338,7 @@ document.addEventListener('change', async (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.ctrlKey && e.key === 'k') { e.preventDefault(); openPalette(); }
+  if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); }
   if (e.key === 'Escape') document.body.classList.remove('nav-open');
   // "/" jumps to the settings search.
   if (e.key === '/' && $<HTMLDialogElement>('#settings').open && !(e.target as HTMLElement).matches('input, textarea')) { e.preventDefault(); $('#settings-search').focus(); }
@@ -389,10 +402,26 @@ setInterval(() => {
 await document.fonts.load('13px "Geist Mono Variable"').catch(() => {});
 applyTheme();
 renderNotify();
-state.me = await api('GET', '/api/me');
-document.body.classList.toggle('remote', !state.me.local);
-$('#logout-btn').hidden = !state.me.user;
-state.config = await api('GET', '/api/config');
-state.history = await api<History>('GET', '/api/stats/history').catch(() => state.history);
-render();
-connect(onMessage);
+async function boot() {
+  try {
+    state.me = await api('GET', '/api/me');
+    document.body.classList.toggle('remote', !state.me.local);
+    $('#logout-btn').hidden = !state.me.user;
+    state.config = await api('GET', '/api/config');
+  } catch (err) {
+    if ((err as { status?: number }).status === 401) return; // already redirecting to login
+    const page = $('#page');
+    page.classList.add('visible');
+    delete page.dataset.view;
+    page.innerHTML = `<div class="page-inner">${emptyState('ph-plugs', "Can't reach Devdeck", esc((err as Error).message), '<button class="btn btn-primary" id="boot-retry"><i class="ph ph-arrow-clockwise"></i>Retry</button>')}</div>`;
+    $('#boot-retry').onclick = boot;
+    return;
+  }
+  state.history = await api<History>('GET', '/api/stats/history').catch(() => state.history);
+  render();
+  connect(onMessage);
+}
+await boot();
+
+// The mobile menu is modal: while it is open the page behind it can't be tabbed into.
+new MutationObserver(() => { $('.main').inert = document.body.classList.contains('nav-open'); }).observe(document.body, { attributes: true, attributeFilter: ['class'] });

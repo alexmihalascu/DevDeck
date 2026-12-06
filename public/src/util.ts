@@ -39,7 +39,7 @@ export function toast(text: string, error = false) {
   el.className = `toast${error ? ' err' : ''}`;
   el.setAttribute('role', error ? 'alert' : 'status');
   el.innerHTML = `<i class="ph-fill ${error ? 'ph-warning-circle' : 'ph-check-circle'}"></i><span class="toast-text"></span>
-    <button class="icon-btn" title="Dismiss"><i class="ph ph-x"></i></button>`;
+    <button class="icon-btn" title="Dismiss" aria-label="Dismiss"><i class="ph ph-x"></i></button>`;
   el.querySelector('.toast-text')!.textContent = text;
   const close = () => { el.classList.add('out'); setTimeout(() => el.remove(), 200); };
   el.querySelector('button')!.onclick = close;
@@ -82,13 +82,15 @@ function sameKind(a: Node, b: Node) {
 function patchNode(cur: Node, n: Node) {
   if (cur.nodeType !== 1) { if (cur.nodeValue !== n.nodeValue) cur.nodeValue = n.nodeValue; return; }
   const a = cur as HTMLElement, b = n as HTMLElement;
+  // Only a change in what the server wants overrides what the user did: compare the markup, not the live property.
+  const hadChecked = a.hasAttribute('checked'), hadValue = a.getAttribute('value');
   for (const { name } of [...a.attributes]) if (!b.hasAttribute(name)) a.removeAttribute(name);
   for (const { name, value } of [...b.attributes]) if (a.getAttribute(name) !== value) a.setAttribute(name, value);
   if (a instanceof HTMLTextAreaElement) return; // its text is the user's
   if (a instanceof HTMLInputElement) {
     // Properties, not attributes, are what the user sees; leave the field being edited alone.
-    if (a.type === 'checkbox' || a.type === 'radio') a.checked = b.hasAttribute('checked');
-    else if (document.activeElement !== a) a.value = (b as HTMLInputElement).value;
+    if (a.type === 'checkbox' || a.type === 'radio') { if (hadChecked !== b.hasAttribute('checked')) a.checked = b.hasAttribute('checked'); }
+    else if (hadValue !== b.getAttribute('value') && document.activeElement !== a) a.value = (b as HTMLInputElement).value;
     return;
   }
   // A child list another module owns (it says so with data-own) is left as is.

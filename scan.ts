@@ -18,7 +18,7 @@ const subdirs = (dir: string): string[] => {
   } catch { return []; }
 };
 
-const readJson = <T>(file: string): T | null => { try { return JSON.parse(fs.readFileSync(file, 'utf8')) as T; } catch { return null; } };
+const readJson = <T>(file: string): T | null => { try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) as T; } catch { return null; } };
 const readPkg = (dir: string) => readJson<PackageJson>(path.join(dir, 'package.json'));
 export const readScripts = (dir: string, pm: PackageManager = 'npm'): string[] | null => {
   const p = readJson<PackageJson | ComposerJson>(path.join(dir, pm === 'composer' ? 'composer.json' : 'package.json'));
@@ -159,9 +159,13 @@ export function scanAll({ roots = [], manual = [], excluded = [] }: { roots?: st
 }
 
 // Fresh scan wins for structure, old config wins for user choices (name, hidden, autostart, links).
-export function merge(oldProjects: Project[] = [], fresh: Project[]): Project[] {
+export function merge(oldProjects: Project[] = [], fresh: Project[], manual: string[] = []): Project[] {
   const old = new Map(oldProjects.map((p) => [p.id, p]));
-  return fresh.map((p) => {
+  // A manual folder that is temporarily unreachable (unplugged drive, network share) keeps its settings, marked missing.
+  const keys = new Set(manual.map(pathKey));
+  const gone = oldProjects.filter((o) => keys.has(pathKey(o.path)) && !fresh.some((p) => p.id === o.id) && !fs.existsSync(o.path))
+    .map((o) => ({ ...o, missing: true }));
+  return [...fresh, ...gone].map((p) => {
     const o = old.get(p.id);
     if (!o) return p;
     const oldApps = new Map(o.apps.map((a) => [a.id, a]));

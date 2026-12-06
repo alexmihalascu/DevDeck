@@ -21,7 +21,7 @@ test('malformed unrelated cookies do not break session authentication', () => {
 test('starting MFA setup cannot disable an already enabled second factor', () => {
   const { auth, uid } = account();
   const { secret } = auth.startMfa(uid);
-  auth.confirmMfa(uid, totp(secret));
+  auth.confirmMfa(uid, totp(secret, Date.now() - 30_000));
   assert.throws(() => auth.startMfa(uid), /already enabled/i);
   assert.equal(auth.users()[0].totp_enabled, true);
   const result = auth.login('127.0.0.1', 'tester', password);
@@ -32,7 +32,7 @@ test('starting MFA setup cannot disable an already enabled second factor', () =>
 test('password reset invalidates pending MFA login tickets as well as sessions', () => {
   const { auth, uid } = account();
   const { secret } = auth.startMfa(uid);
-  auth.confirmMfa(uid, totp(secret));
+  auth.confirmMfa(uid, totp(secret, Date.now() - 30_000));
   const pending = ticket(auth.login('127.0.0.1', 'tester', password));
   auth.setPassword(uid, 'replacement-password');
   assert.ok('error' in auth.loginMfa('127.0.0.1', pending, totp(secret)));
@@ -41,12 +41,12 @@ test('password reset invalidates pending MFA login tickets as well as sessions',
 test('deleting and recreating an account cannot reuse its pending login tickets', () => {
   const { auth, uid } = account();
   const first = auth.startMfa(uid);
-  auth.confirmMfa(uid, totp(first.secret));
+  auth.confirmMfa(uid, totp(first.secret, Date.now() - 30_000));
   const pending = ticket(auth.login('127.0.0.1', 'tester', password));
   auth.deleteUser(uid);
   auth.createUser('replacement', password);
   const replacement = auth.startMfa(auth.users()[0].id);
-  auth.confirmMfa(auth.users()[0].id, totp(replacement.secret));
+  auth.confirmMfa(auth.users()[0].id, totp(replacement.secret, Date.now() - 30_000));
   assert.ok('error' in auth.loginMfa('127.0.0.1', pending, totp(replacement.secret)));
 });
 

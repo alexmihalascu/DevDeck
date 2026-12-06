@@ -36,14 +36,14 @@
       </section>
       <section class="side-section">
         <h2 class="side-label">Services
-          <button class="icon-btn sm" data-act="edit-service" title="Add service"><i class="ph ph-plus"></i></button>
+          <button class="icon-btn sm" data-act="edit-service" title="Add service" aria-label="Add service"><i class="ph ph-plus"></i></button>
         </h2>
         <div id="services"></div>
       </section>
       <section class="side-section">
         <h2 class="side-label">Projects
-          <button class="icon-btn sm" data-act="toggle-hidden" title="Show hidden projects"><i class="ph ph-eye"></i></button>
-          <button class="icon-btn sm" data-act="rescan" title="Rescan folders"><i class="ph ph-arrow-clockwise"></i></button>
+          <button class="icon-btn sm" data-act="toggle-hidden" title="Show hidden projects" aria-label="Show hidden projects"><i class="ph ph-eye"></i></button>
+          <button class="icon-btn sm" data-act="rescan" title="Rescan folders" aria-label="Rescan folders"><i class="ph ph-arrow-clockwise"></i></button>
         </h2>
         <div class="project-filters" id="project-filters" role="group" aria-label="Filter projects by status"></div>
         <nav id="projects" aria-label="Projects"></nav>
@@ -52,10 +52,10 @@
 
     <footer class="side-foot">
       <button class="btn grow" data-act="import" data-kind="project"><i class="ph ph-download-simple"></i>Import project</button>
-      <button class="icon-btn" data-act="import" data-kind="root" title="Add workspace folder"><i class="ph ph-folder-plus"></i></button>
-      <button class="icon-btn" data-act="settings" title="Settings"><i class="ph ph-gear-six"></i></button>
-      <button class="icon-btn" data-act="logout" id="logout-btn" title="Sign out" hidden><i class="ph ph-sign-out"></i></button>
-      <button class="icon-btn" data-act="theme" id="theme-btn" title="Theme"><i class="ph ph-circle-half"></i></button>
+      <button class="icon-btn" data-act="import" data-kind="root" title="Add workspace folder" aria-label="Add workspace folder"><i class="ph ph-folder-plus"></i></button>
+      <button class="icon-btn" data-act="settings" title="Settings" aria-label="Settings"><i class="ph ph-gear-six"></i></button>
+      <button class="icon-btn" data-act="logout" id="logout-btn" title="Sign out" hidden aria-label="Sign out"><i class="ph ph-sign-out"></i></button>
+      <button class="icon-btn" data-act="theme" id="theme-btn" title="Theme" aria-label="Theme"><i class="ph ph-circle-half"></i></button>
     </footer>
   </aside>
 
@@ -119,8 +119,8 @@
     <div class="log-head">
       <div class="grow"><h2 id="log-title"></h2><div class="row-sub mono" id="log-path"></div></div>
       <label class="follow"><input type="checkbox" id="log-follow" checked> Follow</label>
-      <button class="icon-btn" data-act="log-refresh" title="Refresh"><i class="ph ph-arrow-clockwise"></i></button>
-      <button class="icon-btn" data-act="close-log" title="Close"><i class="ph ph-x"></i></button>
+      <button class="icon-btn" data-act="log-refresh" title="Refresh" aria-label="Refresh"><i class="ph ph-arrow-clockwise"></i></button>
+      <button class="icon-btn" data-act="close-log" title="Close" aria-label="Close"><i class="ph ph-x"></i></button>
     </div>
     <pre class="log-body" id="log-body"></pre>
     <div class="log-meta muted" id="log-meta"></div>
@@ -136,7 +136,7 @@
     <div class="set-main">
       <header class="set-head">
         <div class="crumb" id="settings-crumb"></div>
-        <button class="icon-btn" data-act="close-settings" title="Close (Esc)"><i class="ph ph-x"></i></button>
+        <button class="icon-btn" data-act="close-settings" title="Close (Esc)" aria-label="Close (Esc)"><i class="ph ph-x"></i></button>
       </header>
       <div class="set-scroll" id="settings-scroll"><div class="set-page" id="settings-body"></div></div>
     </div>
@@ -156,8 +156,8 @@
   </dialog>
 
   <dialog id="palette" class="palette">
-    <input id="palette-input" placeholder="Run a script, open a project, start a service..." autocomplete="off" spellcheck="false" aria-label="Command">
-    <div id="palette-list" class="pal-list"></div>
+    <input id="palette-input" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list" placeholder="Run a script, open a project, start a service..." autocomplete="off" spellcheck="false" aria-label="Command">
+    <div id="palette-list" class="pal-list" role="listbox" aria-label="Commands"></div>
     <div class="pal-foot" aria-hidden="true"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>Enter</kbd> run</span><span><kbd>Esc</kbd> close</span></div>
   </dialog>
 

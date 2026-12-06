@@ -34,4 +34,4 @@ Everything Devdeck stores (config, accounts, backups) lives in `data/`, which is
 ## Security notes
 
 The server can run commands on your PC, so every request needs a session; it checks the Host and Origin headers,
-rate-limits sign-in and keeps only hashes of passwords and session tokens. Traffic is plain HTTP: use network access only on a network you trust.
+rate-limits sign-in and keeps only hashes of passwords and session tokens. Traffic is plain HTTP: use network access only on a network you trust, or put Devdeck behind an HTTPS proxy (the session cookie then gets the Secure flag). Shells, service commands and phpMyAdmin are refused from other devices unless the host PC sets `allowRemoteShell` to true in config.json.

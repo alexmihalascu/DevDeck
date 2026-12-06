@@ -3,8 +3,9 @@ import { beforeEach, test } from 'node:test';
 import type { Project, Service, TermMeta } from '../types.ts';
 import type { TermView } from '../public/src/state.ts';
 
-// state.ts registers a handler on `window` when imported; give Node one before loading it.
+// state.ts registers handlers on `window` and `document` when imported; give Node stand-ins before loading it.
 (globalThis as { window?: unknown }).window ??= {};
+(globalThis as { document?: unknown }).document ??= { addEventListener() {} };
 const { state, persist, visibleProjects, toggleFavorite, statusOf, serviceState, serviceUrl } = await import('../public/src/state.ts');
 
 const project = (id: string, hidden = false): Project => ({

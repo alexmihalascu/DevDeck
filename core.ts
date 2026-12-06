@@ -32,11 +32,19 @@ export const psQuote = (s: string) => `'${s.replaceAll("'", "''")}'`;
 // ---------- config ----------
 const CONFIG_FILE = path.join(DATA, 'config.json');
 export const config: Config = { roots: [], manual: [], excluded: [], projects: [], services: [], mysql: { user: 'root', password: '' } };
-try { Object.assign(config, JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'))); } catch {}
+// A broken config.json is set aside (never overwritten); the last good copy (.bak) is tried next.
+for (const f of [CONFIG_FILE, `${CONFIG_FILE}.bak`]) {
+  if (!fs.existsSync(f)) continue;
+  try { Object.assign(config, JSON.parse(fs.readFileSync(f, 'utf8'))); break; }
+  catch { try { fs.renameSync(f, `${f}.corrupt-${Date.now()}`); } catch {} }
+}
 config.excluded ||= [];
 export const save = () => {
   fs.mkdirSync(DATA, { recursive: true });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+  const tmp = `${CONFIG_FILE}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(config, null, 2));
+  try { fs.copyFileSync(CONFIG_FILE, `${CONFIG_FILE}.bak`); } catch {}
+  fs.renameSync(tmp, CONFIG_FILE);
 };
 // Secrets (MySQL password) never leave the server.
 export const publicConfig = (): PublicConfig => ({ ...config, mysql: { user: config.mysql?.user || 'root', hasPassword: !!config.mysql?.password } });
@@ -88,7 +96,7 @@ export function rescan() {
     .filter((p) => p.id.toLowerCase() !== ROOT.toLowerCase()) // Devdeck itself is not a project
     .filter((p) => !(htdocs && path.dirname(p.path).toLowerCase() === htdocs && XAMPP_SAMPLES.has(p.name.toLowerCase())))
     .map((p) => htdocs && p.path.toLowerCase().startsWith(htdocs + path.sep)
-      ? { ...p, url: `http://localhost/${p.path.slice(htdocs.length + 1).replaceAll('\\', '/')}/` } : p));
+      ? { ...p, url: `http://localhost/${p.path.slice(htdocs.length + 1).replaceAll('\\', '/')}/` } : p), config.manual);
   save();
 }
 export function findApp(appId: string | undefined): { project?: Project; app?: App } {
@@ -101,4 +109,8 @@ export function findApp(appId: string | undefined): { project?: Project; app?: A
 
 // ---------- browsers ----------
 export const clients = new Set<WebSocket>();
-export const broadcast = (msg: ServerMsg) => { const s = JSON.stringify(msg); for (const c of clients) c.send(s); };
+export const broadcast = (msg: ServerMsg) => { const s = JSON.stringify(msg); for (const c of clients) {
+  // A stalled browser must not make the server buffer terminal output without limit.
+  if (msg.t === 'output' && c.bufferedAmount > 8 << 20) continue;
+  c.send(s);
+} };

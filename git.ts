@@ -14,11 +14,11 @@ export const findExe = (name: string): string | null => (process.env.PATH || '')
 const GIT = findExe('git');
 
 // Every git call goes through execFile (no shell), so paths and messages are never parsed as commands.
-const git = (cwd: string, args: string[], { allowFail = false } = {}) => new Promise<string>((resolve, reject) => {
+const git = (cwd: string, args: string[], { allowFail = false, timeout = 30_000 } = {}) => new Promise<string>((resolve, reject) => {
   // Falling back to a bare name would search the project's cwd on Windows.
   if (!GIT) return reject(fail('Git executable not found on PATH.', 404));
   execFile(GIT, ['--literal-pathspecs', '-c', 'core.quotepath=false', '-c', 'color.ui=false', ...args],
-    { cwd, maxBuffer: 32 * 1024 * 1024, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
+    { cwd, timeout, maxBuffer: 32 * 1024 * 1024, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
     (err, stdout, stderr) => {
       if (err && !allowFail) return reject(fail((stderr || err.message).trim()));
       resolve(stdout);
@@ -93,7 +93,7 @@ export async function commit(dir: string, message: string, files: string[]) {
 const REMOTE = { fetch: ['fetch', '--prune'], pull: ['pull', '--ff-only'], push: ['push'] } as const;
 export const remote = (dir: string, action: string) => {
   if (!Object.hasOwn(REMOTE, action)) throw fail('Unknown action');
-  return git(dir, [...REMOTE[action as keyof typeof REMOTE]]).then((out) => out || `${action}: done`);
+  return git(dir, [...REMOTE[action as keyof typeof REMOTE]], { timeout: 120_000 }).then((out) => out || `${action}: done`);
 };
 
 if (process.argv[1]?.endsWith('git.ts') && process.argv.includes('--test')) {

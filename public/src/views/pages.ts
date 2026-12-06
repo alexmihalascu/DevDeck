@@ -68,7 +68,7 @@ export async function loadRequirements(projectId: string, force = false) {
   state.requirements[projectId] = { items: r?.items || [], at: r?.at || 0, loading: true };
   try {
     state.requirements[projectId] = { items: await api<Requirement[]>('POST', '/api/requirements', { projectId }), at: Date.now() };
-  } catch { state.requirements[projectId] = { items: r?.items || [], at: Date.now() }; }
+  } catch (err) { state.requirements[projectId] = { items: r?.items || [], at: Date.now(), error: (err as Error).message }; }
   if (state.selected === projectId) render();
 }
 
@@ -105,17 +105,20 @@ function bootBlock(p: Project): string {
 const REQ_ICON ={ ok: 'ph-check-circle', warn: 'ph-warning', fail: 'ph-x-circle', unknown: 'ph-question' };
 function requirementsBlock(p: Project): string {
   loadRequirements(p.id);
-  const items = state.requirements[p.id]?.items || [];
+  const r = state.requirements[p.id];
+  const items = r?.items || [];
+  const checking = !r || (!!r.loading && !r.at);
   const bad = items.filter((i) => !i.skipped && (i.status === 'fail' || i.status === 'warn')).length;
   const skippedCount = items.filter((i) => i.skipped).length;
   return `<section class="app-block req">
     <div class="app-top">
       <i class="ph ${bad ? 'ph-warning-circle bad' : 'ph-seal-check good'}"></i>
       <h3>Requirements</h3>
-      <span class="muted small">${!items.length ? 'checking...' : bad ? `${bad} need attention` : 'all good'}${skippedCount ? `, ${skippedCount} skipped` : ''}</span>
-      <div class="actions"><button class="icon-btn" data-act="req-refresh" title="Check again"><i class="ph ph-arrow-clockwise"></i></button></div>
+      <span class="muted small">${checking ? 'checking...' : r.error ? 'check failed' : !items.length ? 'nothing to check' : bad ? `${bad} need attention` : 'all good'}${skippedCount ? `, ${skippedCount} skipped` : ''}</span>
+      <div class="actions"><button class="icon-btn" data-act="req-refresh" title="Check again" aria-label="Check again"><i class="ph ph-arrow-clockwise"></i></button></div>
     </div>
-    ${!items.length && state.requirements[p.id]?.loading ? skeletonRows(2) : ''}
+    ${checking && !items.length ? skeletonRows(2) : ''}
+    ${r?.error && !items.length ? emptyState('ph-plugs', "Couldn't run the checks", esc(r.error), '<button class="btn sm" data-act="req-refresh"><i class="ph ph-arrow-clockwise"></i>Retry</button>', true) : ''}
     ${items.map((i) => `<div class="req-row ${i.skipped ? 'skipped' : i.status}">
       <i class="ph-fill ${i.skipped ? 'ph-minus-circle' : REQ_ICON[i.status]}" aria-label="${i.skipped ? 'skipped' : i.status}"></i>
       <span class="req-label">${esc(i.label)}</span><span class="req-detail">${i.skipped ? '<span class="tag">Skipped</span> ' : ''}${esc(i.detail)}</span>
@@ -164,7 +167,7 @@ export function overviewPage(p: Project): string {
           <div class="actions">
             ${a.install && a.install !== 'ok' ? `<span class="tag err" title="Fix it under Requirements">${a.install === 'missing' ? 'not installed' : 'deps missing'}</span>` : ''}
             <button class="btn sm" data-act="shell"><i class="ph ph-terminal-window"></i>Shell</button>
-            ${a.path !== p.path ? `<button class="icon-btn host-only" data-act="open" data-with="code" data-path="${esc(a.path)}" title="Open ${esc(rel)} in VS Code"><i class="ph ph-code"></i></button>` : ''}
+            ${a.path !== p.path ? `<button class="icon-btn host-only" data-act="open" data-with="code" data-path="${esc(a.path)}" title="Open ${esc(rel)} in VS Code" aria-label="Open ${esc(rel)} in VS Code"><i class="ph ph-code"></i></button>` : ''}
           </div>
         </div>
         ${a.scripts.map((s) => {
@@ -172,8 +175,8 @@ export function overviewPage(p: Project): string {
           const run = m?.status === 'running';
           const star = a.autostart === s;
           return `<div class="script-row${run ? ' running' : ''}">
-            ${run ? `<button class="icon-btn run stop" data-act="kill" data-tid="${m!.id}" title="Stop"><i class="ph-fill ph-stop"></i></button>`
-              : `<button class="icon-btn run" data-act="run" data-script="${esc(s)}" title="${esc(a.pm)} run ${esc(s)}"><i class="ph-fill ph-play"></i></button>`}
+            ${run ? `<button class="icon-btn run stop" data-act="kill" data-tid="${m!.id}" title="Stop" aria-label="Stop"><i class="ph-fill ph-stop"></i></button>`
+              : `<button class="icon-btn run" data-act="run" data-script="${esc(s)}" title="${esc(a.pm)} run ${esc(s)}" aria-label="${esc(a.pm)} run ${esc(s)}"><i class="ph-fill ph-play"></i></button>`}
             <span class="name">${esc(s)}</span>
             <span class="cmd" title="${esc(a.cmds?.[s])}">${esc(a.cmds?.[s])}</span>
             <span class="meta">
@@ -181,7 +184,7 @@ export function overviewPage(p: Project): string {
               ${conflictNote(m)}
               ${m ? portLink(m) : ''}
               ${m ? `<button class="btn sm" data-act="focus" data-tid="${m.id}">${run ? 'View' : m.killed || !m.code ? 'Log' : `exit ${m.code}`}</button>` : ''}
-              <button class="icon-btn sm star${star ? ' on' : ''}" data-act="auto" data-script="${esc(s)}" title="${star ? 'Remove from Start all' : 'Include in Start all'}"><i class="${star ? 'ph-fill' : 'ph'} ph-star"></i></button>
+              <button class="icon-btn sm star${star ? ' on' : ''}" data-act="auto" data-script="${esc(s)}" title="${star ? 'Remove from Start all' : 'Include in Start all'}" aria-label="${star ? 'Remove from Start all' : 'Include in Start all'}"><i class="${star ? 'ph-fill' : 'ph'} ph-star"></i></button>
             </span>
           </div>`;
         }).join('') || '<p class="list-row muted">No scripts.</p>'}
@@ -252,7 +255,7 @@ function databaseSection(): string {
       <div class="list-row"><i class="ph ph-file-sql muted"></i>
         <div class="grow"><div class="mono">${esc(b.file)}</div><div class="sub">${esc(b.name)}, ${fmtSize(b.size)}, ${new Date(b.at).toLocaleString()}${({ 'pre-restore': ', copy made before a restore', auto: ', automatic', 'pre-pull': ', made before git pull' } as Record<string, string>)[b.kind] || ''}</div></div>
         <button class="btn sm" data-act="db-restore" data-file="${esc(b.file)}" data-db="${esc(b.name)}" ${state.dbBusy ? 'disabled' : ''}><i class="ph ph-clock-counter-clockwise"></i>Restore</button>
-        <button class="icon-btn" data-act="db-delete" data-file="${esc(b.file)}" title="Delete backup"><i class="ph ph-trash"></i></button>
+        <button class="icon-btn" data-act="db-delete" data-file="${esc(b.file)}" title="Delete backup" aria-label="Delete backup"><i class="ph ph-trash"></i></button>
       </div>`).join('')}</div>` : emptyState('ph-file-sql', 'No backups yet', "They are plain .sql files in Devdeck's data/backups folder.", '', true)}
   </section>`;
 }
@@ -292,8 +295,8 @@ export function servicesPage(): string {
           ${canRestart ? '<button class="btn sm" data-act="restart-service"><i class="ph ph-arrow-clockwise"></i>Restart</button>' : ''}
           <button class="btn sm${svc.autostart ? ' on' : ''}" data-act="service-autostart" aria-pressed="${svc.autostart}" title="Start this service when Devdeck starts"><i class="ph ph-power"></i>Auto-start ${svc.autostart ? 'on' : 'off'}</button>
           ${m ? `<button class="btn sm" data-act="focus" data-tid="${m.id}"><i class="ph ph-terminal-window"></i>Output</button>` : ''}
-          <button class="icon-btn" data-act="edit-service" title="Edit"><i class="ph ph-pencil-simple"></i></button>
-          <button class="icon-btn" data-act="remove-service" title="Remove"><i class="ph ph-trash"></i></button>
+          <button class="icon-btn" data-act="edit-service" title="Edit" aria-label="Edit"><i class="ph ph-pencil-simple"></i></button>
+          <button class="icon-btn" data-act="remove-service" title="Remove" aria-label="Remove"><i class="ph ph-trash"></i></button>
         </div>
       </div>
       <div class="script-row"><i class="ph ph-terminal muted center"></i><span class="name">command</span><span class="cmd" title="${esc(svc.cmd)}">${esc(svc.cmd)}</span><span></span></div>

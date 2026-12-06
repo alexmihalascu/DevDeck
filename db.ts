@@ -61,7 +61,18 @@ export function createDb({ dir, bin, creds }: DbOptions) {
     });
   }
 
-  async function backup(name: string, suffix = '') {
+  // One operation at a time per database (backup / restore / prune must not interleave).
+  const chains = new Map<string, Promise<unknown>>();
+  const locked = <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+    const next = (chains.get(name) ?? Promise.resolve()).then(fn, fn);
+    const tail = next.catch(() => {});
+    chains.set(name, tail);
+    void tail.then(() => { if (chains.get(name) === tail) chains.delete(name); });
+    return next;
+  };
+
+  const backup = (name: string, suffix = '') => locked(name, () => backupNow(name, suffix));
+  async function backupNow(name: string, suffix = '') {
     if (!NAME_RE.test(name || '')) throw fail('Bad database name');
     if (!['', '-pre-restore', '-auto', '-pre-pull'].includes(suffix)) throw fail('Bad backup kind');
     if (!(await databases()).some((d) => d.name === name)) throw fail(`Database "${name}" does not exist`, 404);
@@ -69,20 +80,23 @@ export function createDb({ dir, bin, creds }: DbOptions) {
     const file = path.join(dir, `${name}-${stamp()}-${randomBytes(6).toString('hex')}${suffix}.sql`);
     const partial = `${file}.partial`;
     try {
-      await run('mysqldump', ['--single-transaction', '--routines', '--triggers', '--events', '--databases', name, `--result-file=${partial}`]);
+      await run('mysqldump', ['--single-transaction', '--routines', '--triggers', '--events', '--add-drop-database', '--databases', name, `--result-file=${partial}`]);
       // Publish only completed dumps. Unique names keep concurrent backups independent.
       fs.renameSync(partial, file);
     } catch (e) { fs.rmSync(partial, { force: true }); throw e; }
     return { file: path.basename(file), size: fs.statSync(file).size };
   }
 
-  async function restore(file: string) {
+  function restore(file: string) {
     const info = parseBackup(file || '');
     const full = path.join(dir, path.basename(file || ''));
     if (!info || !fs.existsSync(full)) throw fail('Unknown backup file', 404);
+    return locked(info.name, () => restoreNow(info.name, full));
+  }
+  async function restoreNow(name: string, full: string) {
     // Safety net: snapshot the current state before overwriting it.
     let safety: string | null = null;
-    if ((await databases()).some((d) => d.name === info.name)) safety = (await backup(info.name, '-pre-restore')).file;
+    if ((await databases()).some((d) => d.name === name)) safety = (await backupNow(name, '-pre-restore')).file;
     const p = spawn(exe('mysql'), ['-u', user()], { env: env(), windowsHide: true });
     const exited = new Promise<void>((resolve, reject) => {
       let errOut = '';
@@ -92,10 +106,12 @@ export function createDb({ dir, bin, creds }: DbOptions) {
     });
     try { await Promise.all([exited, pipeline(fs.createReadStream(full), p.stdin)]); }
     catch (e) {
-      // mysql dying on bad SQL surfaces here as EPIPE; its stderr is the real reason.
-      const real = (e as NodeJS.ErrnoException).code === 'EPIPE' ? await exited.then(() => null, (x) => x) : null;
+      // Whatever broke the pipeline (EPIPE, read error...), mysql's own stderr is the real reason.
+      p.stdin.destroy();
+      const real = await Promise.race([exited.then(() => null, (x) => x), new Promise<null>((r) => setTimeout(r, 1000, null))]); // stdin closed: a healthy mysql exits at once
       p.kill();
-      throw real || e;
+      const err = (real || e) as Error;
+      throw fail(safety ? `${err.message} (database state before restore saved as ${safety})` : err.message, (err as { status?: number }).status);
     }
     return { ok: true, safety };
   }
@@ -114,16 +130,19 @@ export function createDb({ dir, bin, creds }: DbOptions) {
       await run('mysql', ['-e', `CREATE DATABASE IF NOT EXISTS \`${name}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`]);
       return { ok: true };
     },
-    // Scheduled backups rotate: keep the newest `keep` automatic copies per database, never touch manual ones.
+    // Rotation: keep the newest `keep` copies per database and kind (auto, pre-restore, pre-pull); manual ones are never touched.
     prune(keep: number) {
       if (!Number.isInteger(keep) || keep < 1) throw fail('Keep must be a positive integer');
       const byDb = new Map<string, BackupFile[]>();
-      for (const b of backups().filter((x) => x.kind === 'auto')) {
-        const list = byDb.get(b.name) || [];
+      for (const b of backups().filter((x) => x.kind !== 'manual')) {
+        if (chains.has(b.name)) continue; // a backup/restore of this database is running right now
+        const list = byDb.get(`${b.name}|${b.kind}`) || [];
         list.push(b);
-        byDb.set(b.name, list);
+        byDb.set(`${b.name}|${b.kind}`, list);
       }
-      for (const list of byDb.values()) for (const b of list.slice(keep)) fs.unlinkSync(path.join(dir, b.file));
+      for (const list of byDb.values()) for (const b of list.slice(keep)) {
+        try { fs.unlinkSync(path.join(dir, b.file)); } catch {}
+      }
     },
     restore,
     remove: (file: string) => {

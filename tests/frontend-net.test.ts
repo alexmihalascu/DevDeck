@@ -48,7 +48,8 @@ test('socket reconnect keeps retrying through a longer server outage', async (t)
   try {
     Socket.sockets[0].close();
     assert.equal(offline.hidden, false);
-    for (let i = 0; i < 3; i++) { t.mock.timers.tick(1000); await setImmediate(); }
+    // Backoff: 1 s, 2 s, 4 s.
+    for (const wait of [1000, 2000, 4000]) { t.mock.timers.tick(wait); await setImmediate(); }
     assert.equal(requests, 3);
     assert.equal(Socket.sockets.length, 2);
     Socket.sockets[1].onopen?.();

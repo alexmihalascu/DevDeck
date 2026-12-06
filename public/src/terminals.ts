@@ -11,6 +11,16 @@ export function xtermTheme() {
   return { background: v('--term-bg'), foreground: v('--term-fg'), cursor: v('--text'), cursorAccent: v('--term-bg'), selectionBackground: v('--term-sel') };
 }
 
+// navigator.clipboard needs https or localhost; over plain http from another PC fall back to execCommand.
+const copyText = (text: string) => navigator.clipboard ? navigator.clipboard.writeText(text) : new Promise<void>((ok, fail) => {
+  const ta = Object.assign(document.createElement('textarea'), { value: text });
+  document.body.append(ta);
+  ta.select();
+  const done = document.execCommand('copy');
+  ta.remove();
+  done ? ok() : fail();
+});
+
 export function addTerm(meta: TermMeta, buf: string) {
   const el = document.createElement('div');
   el.className = 'pane';
@@ -24,9 +34,12 @@ export function addTerm(meta: TermMeta, buf: string) {
   term.open(el.querySelector('.pane-body') as HTMLElement);
   term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
     if (e.type !== 'keydown' || !e.ctrlKey) return true;
+    const key = e.key.toLowerCase();
+    // Ctrl+K belongs to the command palette (main.ts), not the shell's kill-line.
+    if (key === 'k') return false;
     // Ctrl+C copies when text is selected, otherwise it is a real ^C. Ctrl+V is left to the browser's paste.
-    if (e.key === 'c' && term.hasSelection()) { navigator.clipboard?.writeText(term.getSelection()); term.clearSelection(); return false; }
-    return e.key !== 'v';
+    if (key === 'c' && term.hasSelection()) { copyText(term.getSelection()).catch(() => {}).then(() => { term.clearSelection(); term.focus(); }); return false; }
+    return key !== 'v';
   });
   term.onData((data: string) => send({ t: 'input', id: meta.id, data }));
   term.write(buf);
@@ -37,6 +50,7 @@ export function removeTerm(id: string) {
   const t = state.terms.get(id);
   if (!t) return;
   t.term.dispose();
+  delete state.history.series[`t${id}`];
   t.el.remove();
   state.terms.delete(id);
 }

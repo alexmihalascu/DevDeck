@@ -49,7 +49,7 @@ function renderSidebar() {
   }).join('') || `<button class="row add-row${state.selected === SERVICES ? ' selected-soft' : ''}" data-act="select" data-pid="${SERVICES}"><i class="ph ph-plus"></i><span class="row-main"><span class="row-title">Add a service</span><span class="row-sub">MySQL, Apache, Redis...</span></span></button>`);
 
   $('[data-act=toggle-hidden]').classList.toggle('on', state.showHidden);
-  $('#project-filters').innerHTML = PROJECT_FILTERS.map((filter) => `<button class="btn sm${state.projectFilter === filter ? ' on' : ''}" data-act="project-filter" data-filter="${filter}" aria-pressed="${state.projectFilter === filter}">${({ all: 'All', running: 'Running', stopped: 'Stopped', error: 'Errors' })[filter]}</button>`).join('');
+  morph($('#project-filters'), PROJECT_FILTERS.map((filter) => `<button class="btn sm${state.projectFilter === filter ? ' on' : ''}" data-act="project-filter" data-filter="${filter}" aria-pressed="${state.projectFilter === filter}">${({ all: 'All', running: 'Running', stopped: 'Stopped', error: 'Errors' })[filter]}</button>`).join(''));
   const list = visibleProjects();
   morph($('#projects'), list.map((p) => {
     const metas = termsOf((m) => m.projectId === p.id);
@@ -66,8 +66,8 @@ function renderSidebar() {
 }
 
 const viewToggle = (grid: boolean) => `<div class="seg">
-  <button class="icon-btn${grid ? '' : ' on'}" data-act="view" data-view="tabs" title="One terminal at a time"><i class="ph ph-tabs"></i></button>
-  <button class="icon-btn${grid ? ' on' : ''}" data-act="view" data-view="grid" title="All terminals side by side"><i class="ph ph-squares-four"></i></button></div>`;
+  <button class="icon-btn${grid ? '' : ' on'}" data-act="view" data-view="tabs" title="One terminal at a time" aria-label="One terminal at a time"><i class="ph ph-tabs"></i></button>
+  <button class="icon-btn${grid ? ' on' : ''}" data-act="view" data-view="grid" title="All terminals side by side" aria-label="All terminals side by side"><i class="ph ph-squares-four"></i></button></div>`;
 
 const navBtn = '<button class="icon-btn nav-btn" data-act="nav" title="Projects and services" aria-label="Open menu"><i class="ph ph-list"></i></button>';
 
@@ -88,10 +88,10 @@ function toolbarBody(project: Project | undefined, grid: boolean) {
     </div>
     <button class="btn btn-primary" data-act="start-all" data-pid="${esc(p.id)}" ${p.apps.some((a) => a.autostart) ? '' : 'disabled title="Star a script first"'}><i class="ph-fill ph-play"></i>Start all</button>
     <button class="btn" data-act="stop-all" data-pid="${esc(p.id)}"><i class="ph ph-stop"></i>Stop all</button>
-    <button class="icon-btn host-only" data-act="open" data-with="code" data-path="${esc(p.path)}" title="Open in VS Code"><i class="ph ph-code"></i></button>
-    <button class="icon-btn host-only" data-act="open" data-with="explorer" data-path="${esc(p.path)}" title="Open in Explorer"><i class="ph ph-folder-open"></i></button>
-    <button class="icon-btn host-only" data-act="open-wt" data-pid="${esc(p.id)}" title="Open starred scripts in Windows Terminal"><i class="ph ph-arrow-square-out"></i></button>
-    <button class="icon-btn" data-act="hide" data-pid="${esc(p.id)}" title="${p.hidden ? 'Unhide project' : 'Hide project'}"><i class="ph ${p.hidden ? 'ph-eye' : 'ph-eye-slash'}"></i></button>
+    <button class="icon-btn host-only" data-act="open" data-with="code" data-path="${esc(p.path)}" title="Open in VS Code" aria-label="Open in VS Code"><i class="ph ph-code"></i></button>
+    <button class="icon-btn host-only" data-act="open" data-with="explorer" data-path="${esc(p.path)}" title="Open in Explorer" aria-label="Open in Explorer"><i class="ph ph-folder-open"></i></button>
+    <button class="icon-btn host-only" data-act="open-wt" data-pid="${esc(p.id)}" title="Open starred scripts in Windows Terminal" aria-label="Open starred scripts in Windows Terminal"><i class="ph ph-arrow-square-out"></i></button>
+    <button class="icon-btn" data-act="hide" data-pid="${esc(p.id)}" title="${p.hidden ? 'Unhide project' : 'Hide project'}" aria-label="${p.hidden ? 'Unhide project' : 'Hide project'}"><i class="ph ${p.hidden ? 'ph-eye' : 'ph-eye-slash'}"></i></button>
     <button class="icon-btn" data-act="project-remove" data-pid="${esc(p.id)}" aria-label="Remove ${esc(p.name)} from Devdeck" title="Remove project from Devdeck (files on disk are kept)"><i class="ph ph-trash"></i></button>
     ${termsOf((m) => m.projectId === p.id).length > 1 ? viewToggle(grid) : ''}`;
 }
@@ -113,12 +113,12 @@ function renderMain() {
     ${project.id !== SERVICES ? tab('git', 'ph-git-branch', 'Git', state.git[project.id]?.changed ? ` <span class="count-pill">${state.git[project.id].changed}</span>` : '') : ''}
     ${project.envFiles?.length ? tab('env', 'ph-key', 'Env', ` <span class="count-pill">${project.envFiles.length}</span>`) : ''}
     ${mine.map((m) => `
-      <div class="tab${m.id === activeId ? ' active' : ''}" role="tab" tabindex="0" aria-selected="${m.id === activeId}" data-act="focus" data-tid="${m.id}">
-        <span class="dot ${statusOf([m])}"></span>${esc(m.title)} ${portLink(m)} ${uptime(m)}${m.status === 'running' ? statChip(`t${m.id}`) : ''}
-        ${m.status === 'exited' && !m.killed && m.code ? `<span class="exit">${m.conflict ? `port ${m.conflict} busy` : `exit ${m.code}`}</span>` : ''}
-        ${m.status === 'running' ? '<button class="icon-btn" data-act="kill" title="Stop"><i class="ph ph-stop"></i></button>' : ''}
-        <button class="icon-btn" data-act="restart" title="Restart"><i class="ph ph-arrow-clockwise"></i></button>
-        <button class="icon-btn" data-act="close" title="Close"><i class="ph ph-x"></i></button>
+      <div class="tab term-tab${m.id === activeId ? ' active' : ''}" role="presentation" data-tid="${m.id}">
+        <span class="tab-main" role="tab" tabindex="0" aria-selected="${m.id === activeId}" data-act="focus"><span class="dot ${statusOf([m])}"></span>${esc(m.title)} ${portLink(m)} ${uptime(m)}${m.status === 'running' ? statChip(`t${m.id}`) : ''}
+        ${m.status === 'exited' && !m.killed && m.code ? `<span class="exit">${m.conflict ? `port ${m.conflict} busy` : `exit ${m.code}`}</span>` : ''}</span>
+        ${m.status === 'running' ? '<button class="icon-btn" data-act="kill" title="Stop" aria-label="Stop"><i class="ph ph-stop"></i></button>' : ''}
+        <button class="icon-btn" data-act="restart" title="Restart" aria-label="Restart"><i class="ph ph-arrow-clockwise"></i></button>
+        <button class="icon-btn" data-act="close" title="Close" aria-label="Close"><i class="ph ph-x"></i></button>
       </div>`).join('')}`);
 
   const page = $('#page');

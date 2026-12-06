@@ -30,6 +30,8 @@ export interface Project {
   hidden?: boolean;
   services?: string[];
   bootStart?: boolean;
+  /** Manual folder that is currently unreachable; its settings are kept until it returns. */
+  missing?: boolean;
   /** Requirement ids (Requirement.id, full) the user chose to ignore. */
   skippedReqs?: string[];
 }
@@ -66,6 +68,8 @@ export interface Config {
   backup?: BackupSchedule;
   /** Bring back, after a restart, the scripts that were running (and not stopped by hand). */
   resumeRunning?: boolean;
+  /** Let sessions from other PCs open shells, type into them, edit services and use phpMyAdmin. Off unless the host PC turns it on. */
+  allowRemoteShell?: boolean;
   resume?: { appId: string; script: string }[];
 }
 

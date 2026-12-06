@@ -7,7 +7,7 @@ import pty, { type IPty } from '@lydell/node-pty';
 import { readScripts, runCmd, installState, PMS, isForeign } from './scan.ts';
 import { findExe } from './git.ts';
 import {
-  config, save, findApp, broadcast, isDir, run, psQuote,
+  config, save, findApp, broadcast, clients, isDir, run, psQuote,
   ROOT, SYS, POWERSHELL, TASKKILL,
 } from './core.ts';
 import type { ClientMsg, DockerContainer, Project, DockerState, Health, History, Machine, PackageManager, PortOwner, Stats, TermMeta } from './types.ts';
@@ -197,7 +197,10 @@ export function restartService(serviceId: string): Promise<void> {
 
 export function killAll() {
   for (const rec of terms.values()) {
-    if (rec.pty) try { execFileSync(TASKKILL, ['/T', '/F', '/PID', String(rec.pty.pid)], { stdio: 'ignore' }); } catch {}
+    if (!rec.pty) continue;
+    // Services like MySQL get their graceful stop command first, so shutdown never corrupts data.
+    if (rec.stopCmd) try { execFileSync(POWERSHELL, ['-NoProfile', '-Command', rec.stopCmd], { stdio: 'ignore', windowsHide: true, cwd: rec.cwd, timeout: 10000 }); } catch {}
+    try { execFileSync(TASKKILL, ['/T', '/F', '/PID', String(rec.pty.pid)], { stdio: 'ignore' }); } catch {}
   }
 }
 
@@ -323,7 +326,7 @@ export let health: Health = {};
 export async function listeningPids(): Promise<Record<string, number>> {
   const map: Record<string, number> = {};
   for (const line of (await run(path.join(SYS, 'NETSTAT.EXE'), ['-ano', '-p', 'TCP'])).split('\n')) {
-    const m = line.match(/^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)/);
+    const m = line.match(/^\s*TCP\s+\S+:(\d+)\s+(?:0\.0\.0\.0|\[::\]):0\s+\S+\s+(\d+)/); // foreign address of a listener; the state word is localized
     if (m) map[m[1]] ??= Number(m[2]);
   }
   return map;
@@ -341,7 +344,13 @@ async function procInfo(pids: number[]) {
   for (const p of missing) if (!procCache.has(p)) procCache.set(p, { name: null, startedAt: null });
 }
 // Reads the OS listening table instead of connecting: a TCP probe would spam MySQL's log with aborted connections.
+let healthBusy = false;
 export async function checkHealth() {
+  if (healthBusy) return;
+  healthBusy = true;
+  try { await checkHealthNow(); } finally { healthBusy = false; }
+}
+async function checkHealthNow() {
   const ports = new Set([...config.services.map((s) => s.port), ...[...terms.values()].flatMap((r) => [r.port, r.conflict])].filter((p): p is number => !!p));
   const pids = ports.size ? await listeningPids() : {};
   // PIDs get reused; forget processes that stopped listening so a new owner gets a fresh start time.
@@ -401,7 +410,13 @@ function labelFor(key: string): string {
   return config.services.find((s) => s.port === port)?.name || `:${port}`;
 }
 
+let statsBusy = false;
 async function refreshStats() {
+  if (statsBusy || !clients.size) return; // nobody is watching: skip the process listing
+  statsBusy = true;
+  try { await refreshStatsNow(); } finally { statsBusy = false; }
+}
+async function refreshStatsNow() {
   const now = Date.now();
   machine = machineSample();
   push(history.machine, { at: now, cpu: machine.cpu, mem: machine.memUsed, memTotal: machine.memTotal });

@@ -48,7 +48,7 @@ export function nodeSatisfies(spec: string, version = process.versions.node): bo
   return unknown ? null : false;
 }
 
-const readJson = (f: string) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
+const readJson = (f: string) => { try { return JSON.parse(fs.readFileSync(f, 'utf8').replace(/^\uFEFF/, '')); } catch { return null; } };
 const readText = (f: string) => { try { return fs.readFileSync(f, 'utf8').trim(); } catch { return ''; } };
 export const envKeys = (text: string) => new Set([...text.matchAll(/^\s*(?:export\s+)?([A-Za-z_][\w.-]*)\s*=/gm)].map((m) => m[1]));
 const EXAMPLE_RE = /^\.env\.(example|sample|template|dist)$/i;

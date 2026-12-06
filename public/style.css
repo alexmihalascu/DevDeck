@@ -169,6 +169,8 @@ h1, h2, h3, p { margin: 0; }
 .tab:hover { color: var(--text); background: var(--hover); }
 .tab.active { color: var(--text); background: var(--term-bg); border-color: var(--line); border-bottom-color: var(--term-bg); }
 .tab.active.page-tab { background: var(--bg); border-bottom-color: var(--bg); }
+.term-tab { padding: 0 6px 0 0; }
+.tab-main { display: flex; align-items: center; gap: 7px; height: 100%; padding: 0 4px 0 10px; }
 .tab .icon-btn { width: 22px; height: 22px; font-size: 12px; }
 .tab .exit { color: var(--danger); font: 11px "Geist Mono Variable", monospace; }
 

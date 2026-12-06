@@ -109,3 +109,21 @@ test('backup rotation handles prototype-like database names and leaves manual co
   assert.deepEqual(fs.readdirSync(db.DIR).sort(), names.slice(1));
   assert.throws(() => db.prune(0), /positive integer/);
 });
+
+test('same-database operations run one at a time and rotation covers pre-restore copies', async (t) => {
+  let active = 0, peak = 0;
+  const { db } = fixture(t, (name, args, cb) => {
+    if (name === 'mysql') return cb(null, 'app\t0\t0\n', '');
+    assert.ok(args.includes('--add-drop-database'));
+    peak = Math.max(peak, ++active);
+    setTimeout(() => { fs.writeFileSync(args.find((a) => a.startsWith('--result-file='))!.slice(14), 'x'); active--; cb(null, '', ''); }, 10);
+  });
+  await Promise.all([db.backup('app'), db.backup('app')]);
+  assert.equal(peak, 1);
+  for (const [i, n] of ['app-20261108-120000-pre-restore.sql', 'app-20261108-120001-pre-restore.sql'].entries()) {
+    fs.writeFileSync(path.join(db.DIR, n), 'x'); fs.utimesSync(path.join(db.DIR, n), 1000 + i, 1000 + i);
+  }
+  db.prune(1);
+  assert.equal(fs.readdirSync(db.DIR).filter((f) => f.includes('pre-restore')).length, 1);
+  assert.equal(fs.readdirSync(db.DIR).filter((f) => !f.includes('pre-restore')).length, 2, 'manual copies stay');
+});

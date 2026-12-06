@@ -69,7 +69,7 @@ export function ask(o: AskOptions): Promise<Record<string, string> | null> {
   const ok = $<HTMLButtonElement>('#ask-ok');
   ok.textContent = o.ok || 'OK';
   ok.classList.toggle('danger', !!o.danger);
-  dlg.showModal();
+  if (!dlg.open) dlg.showModal();
   ($<HTMLInputElement>('#ask-fields input') || ok).focus();
   return new Promise((resolve) => { askDone = (v) => { askDone = null; resolve(v); }; });
 }
@@ -153,7 +153,10 @@ export async function loadGit(projectId: string, { keep = false } = {}) {
     v.checked = new Set(paths.filter((p) => !v.unchecked?.has(p)));
     if (v.file && !paths.includes(v.file)) { v.file = null; v.diff = ''; }
     if (!v.file && !v.commit && paths.length) return gitSelect({ file: paths[0] });
-    if (v.file) v.diff = (await api('POST', '/api/git/diff', { projectId, file: v.file })).diff;
+    if (v.file) {
+      const file = v.file, diff = (await api('POST', '/api/git/diff', { projectId, file })).diff;
+      if (v.file === file) v.diff = diff;
+    }
   } catch (err) { v.error = (err as Error).message; }
   drawGit();
 }
@@ -161,9 +164,12 @@ export async function gitSelect({ file, commit }: { file?: string; commit?: stri
   const v = state.gitView!;
   Object.assign(v, { file: file || null, commit: commit || null, diffLoading: true });
   drawGit();
+  let diff: string;
   try {
-    v.diff = (file ? await api('POST', '/api/git/diff', { projectId: v.projectId, file }) : await api('POST', '/api/git/show', { projectId: v.projectId, hash: commit })).diff;
-  } catch (err) { v.diff = (err as Error).message; }
+    diff = (file ? await api('POST', '/api/git/diff', { projectId: v.projectId, file }) : await api('POST', '/api/git/show', { projectId: v.projectId, hash: commit })).diff;
+  } catch (err) { diff = (err as Error).message; }
+  if (v.file !== (file || null) || v.commit !== (commit || null)) return; // a newer selection owns the pane now
+  v.diff = diff;
   v.diffLoading = false;
   drawGit();
 }
@@ -181,7 +187,7 @@ export function gitCommit() {
   const files = v.data!.files.map((f) => f.path).filter((p) => v.checked.has(p));
   if (!files.length) return toast('Select at least one file.', true);
   v.message = $<HTMLTextAreaElement>('#git-msg').value;
-  gitRun('/api/git/commit', { message: v.message, files }).then(() => { if (v.ok) { v.message = ''; drawGit(); } });
+  gitRun('/api/git/commit', { message: v.message, files }).then(() => { if (v.ok) { v.message = ''; $<HTMLTextAreaElement>('#git-msg').value = ''; drawGit(); } });
 }
 function renderDiff(text: string) {
   const lines = text.split('\n');
@@ -201,7 +207,7 @@ export function drawGit() {
   if (!v.data) { page.innerHTML = `<div class="page-inner">${emptyState('ph-git-branch', 'No git here', esc(v.error))}</div>`; return; }
   const d = v.data;
   const busy = v.busy ? 'disabled' : '';
-  page.innerHTML = `<div class="git">
+  morph(page, `<div class="git">
     <div class="git-bar">
       <span class="tag"><i class="ph ph-git-branch"></i>${esc(d.branch || 'detached')}</span>
       ${d.upstream ? `<span class="muted mono small">${esc(d.upstream)}</span>` : '<span class="muted small">no upstream</span>'}
@@ -240,10 +246,11 @@ export function drawGit() {
         <div class="diff-body">${v.diffLoading ? '<div class="dl meta">Loading...</div>' : v.diff ? renderDiff(v.diff) : '<div class="dl meta">Select a file or a commit.</div>'}</div>
       </section>
     </div>
-  </div>`;
+  </div>`);
+  // morph leaves the textarea (and so its focus and text) alone; only a freshly created one needs the saved message.
   const ta = $<HTMLTextAreaElement>('#git-msg');
-  ta.value = msg;
-  if (focused) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+  if (ta.value !== msg) ta.value = msg;
+  if (focused && document.activeElement !== ta) ta.focus();
 }
 
 // ---------- env files ----------
@@ -312,6 +319,7 @@ const ITEMS: { id: string; section: SettingsSection; title: string; desc: string
   { id: 'notify', section: 'general', title: 'Crash notifications', desc: 'A Windows notification when a script or service crashes while Devdeck is in the background.' },
   { id: 'autostart', section: 'general', title: 'Start Devdeck with Windows', desc: 'Runs in the background after you sign in to Windows, no window. Projects and services set to auto-start come up with it.', local: true },
   { id: 'resume', section: 'general', title: 'Restore what was running', desc: "After a restart, Devdeck brings back the scripts that were running and that you hadn't stopped, with the services they need. To start Devdeck before sign-in, run npm run boot-task once.", local: true },
+  { id: 'remote-shell', section: 'general', title: 'Shells from other devices', desc: 'Lets devices signed in from other PCs open terminals, type into them, edit services and use phpMyAdmin. Off keeps this PC safe if an account is stolen.', local: true },
   { id: 'projects', section: 'projects', title: 'Projects', desc: 'Remove a project from Devdeck (nothing is deleted from disk) or restore a removed one.' },
   { id: 'shortcut', section: 'general', title: 'Desktop shortcut', desc: "Starts Devdeck if it isn't running and opens it in the browser.", local: true },
   { id: 'urls', section: 'network', title: 'Addresses on your network', desc: 'Open one of these on another PC or phone and sign in.' },
@@ -378,6 +386,7 @@ function settingsPage(section: SettingsSection): string {
       + group('Notifications', row('notify', switchCtl(state.notify, 'notify', 'Crash notifications')))
       + (me.local ? group('This PC', row('autostart', switchCtl(!!me.autostart, 'autostart-toggle', 'Start Devdeck with Windows'))
         + row('resume', switchCtl(!!state.config.resumeRunning, 'resume-toggle', 'Restore what was running'))
+        + row('remote-shell', switchCtl(!!state.config.allowRemoteShell, 'remote-shell-toggle', 'Shells from other devices'))
         + row('shortcut', '<button class="btn sm" data-act="shortcut"><i class="ph ph-desktop"></i>Create</button>')) : '');
   }
   if (section === 'projects') {
@@ -392,7 +401,7 @@ function settingsPage(section: SettingsSection): string {
   if (section === 'network') {
     const urls = me.urls || [];
     return group('Access from other PCs', row('urls', '', { body: urls.length
-      ? `<div class="url-rows">${urls.map((u) => `<div class="url-row"><code>${esc(u)}</code><button class="icon-btn sm" data-act="copy" data-text="${esc(u)}" title="Copy address"><i class="ph ph-copy"></i></button></div>`).join('')}</div>`
+      ? `<div class="url-rows">${urls.map((u) => `<div class="url-row"><code>${esc(u)}</code><button class="icon-btn sm" data-act="copy" data-text="${esc(u)}" title="Copy address" aria-label="Copy address"><i class="ph ph-copy"></i></button></div>`).join('')}</div>`
       : '<p class="muted small">No network address found. Is this PC on a network?</p>' })
       + row('http', '', { title: `<i class="ph-fill ph-warning warn-ink"></i>${esc(item('http').title)}` }));
   }
@@ -402,7 +411,7 @@ function settingsPage(section: SettingsSection): string {
       ${u.totp_enabled ? `<button class="btn sm" data-act="mfa-disable" data-uid="${u.id}" data-name="${esc(u.username)}">Turn off 2FA</button>`
         : `<button class="btn sm" data-act="mfa-start" data-uid="${u.id}" data-name="${esc(u.username)}"><i class="ph ph-shield-check"></i>Set up 2FA</button>`}
       <button class="btn sm" data-act="user-password" data-uid="${u.id}" data-name="${esc(u.username)}"><i class="ph ph-key"></i>Password</button>
-      ${me.local && u.id !== me.userId ? `<button class="icon-btn" data-act="user-delete" data-uid="${u.id}" data-name="${esc(u.username)}" title="Delete account"><i class="ph ph-trash"></i></button>` : ''}`, {
+      ${me.local && u.id !== me.userId ? `<button class="icon-btn" data-act="user-delete" data-uid="${u.id}" data-name="${esc(u.username)}" title="Delete account" aria-label="Delete account"><i class="ph ph-trash"></i></button>` : ''}`, {
       title: `<span class="set-avatar" style="--h:${hue(u.username)}">${esc(u.username[0]?.toUpperCase())}</span>${esc(u.username)}${u.id === me.userId ? ' <span class="tag">you</span>' : ''}
         ${u.totp_enabled ? '<span class="tag ok"><i class="ph ph-shield-check"></i>2FA</span>' : '<span class="tag warn">no 2FA</span>'}`,
       desc: `Last sign-in ${ago(u.last_login)}`,
@@ -485,7 +494,7 @@ function paletteSource(): PalItem[] {
 export function openPalette() {
   input('#palette-input').value = '';
   filterPalette();
-  $<HTMLDialogElement>('#palette').showModal();
+  if (!$<HTMLDialogElement>('#palette').open) $<HTMLDialogElement>('#palette').showModal();
   input('#palette-input').focus();
 }
 export function filterPalette() {
@@ -496,8 +505,9 @@ export function filterPalette() {
 }
 function drawPalette() {
   $('#palette-list').innerHTML = palItems.map((i, n) => `
-    <div class="pal-item${n === palIndex ? ' active' : ''}" data-index="${n}"><i class="ph ${i.icon}"></i><span class="pal-label">${esc(i.label)}</span><span class="pal-hint">${esc(i.hint)}</span></div>`).join('')
+    <div class="pal-item${n === palIndex ? ' active' : ''}" id="pal-${n}" role="option" aria-selected="${n === palIndex}" data-index="${n}"><i class="ph ${i.icon}"></i><span class="pal-label">${esc(i.label)}</span><span class="pal-hint">${esc(i.hint)}</span></div>`).join('')
     || '<p class="muted pad">Nothing matches.</p>';
+  input('#palette-input').setAttribute('aria-activedescendant', palItems.length ? `pal-${palIndex}` : '');
   document.querySelector('#palette-list .active')?.scrollIntoView({ block: 'nearest' });
 }
 export function paletteKey(e: KeyboardEvent) {

@@ -54,7 +54,7 @@ export const state = {
   dbAt: 0,
   dbLoading: false,
   dbBusy: '',
-  requirements: {} as Record<string, { items: Requirement[]; at: number; loading?: boolean }>,
+  requirements: {} as Record<string, { items: Requirement[]; at: number; loading?: boolean; error?: string }>,
   envView: null as EnvView | null,
   gitView: null as GitView | null,
   notify: store.get('notify', false),
@@ -138,16 +138,19 @@ export const portLink = (m: { port: number | null }) => m.port
   ? `<a class="port" href="http://${location.hostname}:${m.port}" target="_blank" rel="noopener" title="Open in browser">:${m.port}</a>` : '';
 // Icons that failed to load: remembered so the next render draws the letter instead of retrying the image.
 const noIcon = new Set<string>();
-(window as any).devdeckNoIcon = (img: HTMLImageElement, id: string) => {
-  noIcon.add(id);
-  const p = projectOf(id);
+// 'error' does not bubble, so listen in the capture phase; the project id travels as data, never as inline script.
+document.addEventListener('error', (e) => {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement) || !img.dataset.pid) return;
+  noIcon.add(img.dataset.pid);
+  const p = projectOf(img.dataset.pid);
   if (p) img.parentElement!.outerHTML = avatar(p, img.parentElement!.classList.contains('lg') ? 'lg' : '');
-};
+}, true);
 export const avatar = (p: Project, cls = ''): string => {
   const letter = `<span class="avatar-letter" style="--h:${hue(p.name)}">${esc(p.name[0]?.toUpperCase())}</span>`;
   return p.icon
     && !noIcon.has(p.id)
-    ? `<span class="avatar ${cls}"><img src="/api/icon?id=${encodeURIComponent(p.id)}" alt="" loading="lazy" onerror="devdeckNoIcon(this, '${esc(p.id)}')"></span>`
+    ? `<span class="avatar ${cls}"><img src="/api/icon?id=${encodeURIComponent(p.id)}" alt="" loading="lazy" data-pid="${esc(p.id)}"></span>`
     : `<span class="avatar ${cls}">${letter}</span>`;
 };
 export const gitLine = (p: Project) => {

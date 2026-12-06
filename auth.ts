@@ -49,9 +49,15 @@ export function totp(secret: string, time = Date.now(), step = 30): string {
   const o = h[h.length - 1] & 15;
   return String((h.readUInt32BE(o) & 0x7fffffff) % 1e6).padStart(6, '0');
 }
-// One step of clock drift either way.
-export const verifyTotp = (secret: string, code: unknown, now = Date.now()): boolean =>
-  /^\d{6}$/.test(String(code)) && [-1, 0, 1].some((d) => totp(secret, now + d * 30_000) === String(code));
+// The 30 s step a code belongs to, allowing one step of clock drift either way; null when it matches none.
+export const totpStep = (secret: string, code: unknown, now = Date.now()): number | null => {
+  if (!/^\d{6}$/.test(String(code))) return null;
+  const d = [-1, 0, 1].find((x) => totp(secret, now + x * 30_000) === String(code));
+  return d === undefined ? null : Math.floor(now / 30_000) + d;
+};
+export const verifyTotp = (secret: string, code: unknown, now = Date.now()): boolean => totpStep(secret, code, now) !== null;
+export const isSecure = (req: Pick<IncomingMessage, 'headers' | 'socket'>): boolean =>
+  req.headers['x-forwarded-proto'] === 'https' || !!(req.socket as { encrypted?: boolean }).encrypted;
 
 export const isLoopback = (addr = ''): boolean => addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 export const parseCookies = (header = ''): Record<string, string> => Object.fromEntries(header.split(';').flatMap((c) => {
@@ -86,7 +92,16 @@ export function createAuth({ file }: { file: string }) {
   `);
   // Only a hash of the token is stored: a copied database file cannot be used to log in.
   const tokenHash = (t: string) => crypto.createHash('sha256').update(t).digest('hex');
-  const fails = new Map<string, { n: number; until: number }>();
+  // Failed-attempt counters by key: ip:<addr>, user:<name>, mfa:<userId>, pw:<userId>.
+  const fails = new Map<string, { n: number; until: number; at: number }>();
+  // Last TOTP step accepted per user: a code works once. ponytail: in memory, a restart forgets it (30 s window).
+  const lastStep = new Map<number, number>();
+  const codeOk = (u: UserRecord, code: unknown) => {
+    const s = u.totp_secret ? totpStep(u.totp_secret, code) : null;
+    if (s === null || s <= (lastStep.get(u.id) ?? -1)) return false;
+    lastStep.set(u.id, s);
+    return true;
+  };
   const tickets = new Map<string, { userId: number; ip: string; at: number }>();
   const clearTickets = (userId: number) => {
     for (const [ticket, value] of tickets) if (value.userId === userId) tickets.delete(ticket);
@@ -103,15 +118,20 @@ export function createAuth({ file }: { file: string }) {
     db.prepare('UPDATE users SET last_login = ? WHERE id = ?').run(now, user.id);
     return { token };
   }
-  function failed(ip: string) {
-    const f = fails.get(ip);
-    const n = (f?.until && f.until <= Date.now() ? 0 : f?.n || 0) + 1;
-    fails.set(ip, { n, until: n >= MAX_FAILS ? Date.now() + LOCK_MS : 0 });
+  function failed(...keys: string[]) {
+    const now = Date.now();
+    for (const key of keys) {
+      const f = fails.get(key);
+      const n = (f && f.at + LOCK_MS > now ? f.n : 0) + 1; // old failures expire: a counter that is never cleared cannot lock someone out for good
+      fails.set(key, { n, until: n >= MAX_FAILS ? now + LOCK_MS : 0, at: now });
+    }
   }
-  const locked = (ip: string) => {
-    const f = fails.get(ip);
-    return f && f.until > Date.now() ? `Too many attempts. Try again in ${Math.ceil((f.until - Date.now()) / 60000)} min.` : null;
+  const locked = (...keys: string[]) => {
+    const until = Math.max(0, ...keys.map((k) => fails.get(k)?.until ?? 0));
+    return until > Date.now() ? `Too many attempts. Try again in ${Math.ceil((until - Date.now()) / 60000)} min.` : null;
   };
+  const ipKey = (ip: string) => `ip:${ip}`;
+  const nameKey = (name: string) => `user:${name.toLowerCase()}`;
 
   return {
     hasUsers: () => count() > 0,
@@ -126,35 +146,37 @@ export function createAuth({ file }: { file: string }) {
     },
     // Step 1: password. Returns a session, or an MFA ticket when the account has TOTP on.
     login(ip: string, username: unknown, password: unknown, agent?: unknown): LoginResult {
-      const lock = locked(ip);
+      const name = String(username || '').trim();
+      const lock = locked(ipKey(ip), nameKey(name));
       if (lock) return { error: lock, status: 429 };
-      const u = userByName(String(username || '').trim());
+      const u = userByName(name);
       // Hash anyway for unknown users so timing does not reveal which names exist.
       const ok = u ? checkPassword(password, u) : (checkPassword(password, hashPassword('x')), false);
-      if (!u || !ok) { failed(ip); return { error: 'Wrong user or password.', status: 401 }; }
+      if (!u || !ok) { failed(ipKey(ip), nameKey(name)); return { error: 'Wrong user or password.', status: 401 }; }
       if (u.totp_enabled) {
         for (const [key, value] of tickets) if (Date.now() - value.at > MFA_TICKET_MS) tickets.delete(key);
         const ticket = crypto.randomBytes(24).toString('hex');
         tickets.set(ticket, { userId: u.id, ip, at: Date.now() });
         return { mfa: true, ticket };
       }
-      fails.delete(ip);
+      fails.delete(nameKey(u.username)); // only this account's counter: one user's success must not clear an attacker's IP count
       return newSession(u, ip, agent);
     },
     // Step 2: the 6-digit code.
     loginMfa(ip: string, ticket: unknown, code: unknown, agent?: unknown): LoginResult {
-      const lock = locked(ip);
-      if (lock) return { error: lock, status: 429 };
       const t = tickets.get(String(ticket));
-      if (!t || t.ip !== ip || Date.now() - t.at > MFA_TICKET_MS) { tickets.delete(String(ticket)); return { error: 'Login expired. Start again.', status: 401 }; }
-      const u = userById(t.userId);
-      if (!u?.totp_enabled || !u.totp_secret || !verifyTotp(u.totp_secret, code)) { failed(ip); return { error: 'Wrong code.', status: 401 }; }
+      const u = t && userById(t.userId);
+      const keys = [ipKey(ip), ...(u ? [nameKey(u.username)] : [])];
+      const lock = locked(...keys);
+      if (lock) return { error: lock, status: 429 };
+      if (!t || !u || t.ip !== ip || Date.now() - t.at > MFA_TICKET_MS) { tickets.delete(String(ticket)); return { error: 'Login expired. Start again.', status: 401 }; }
+      if (!u.totp_enabled || !codeOk(u, code)) { failed(...keys); return { error: 'Wrong code.', status: 401 }; }
       tickets.delete(String(ticket));
-      fails.delete(ip);
+      fails.delete(nameKey(u.username));
       return newSession(u, ip, agent);
     },
     logout(hash: string) { db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hash); },
-    cookie: (token: string, maxAge = SESSION_DAYS * 86400) => `dd_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}`,
+    cookie: (token: string, maxAge = SESSION_DAYS * 86400, secure = false) => `dd_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure ? '; Secure' : ''}`,
 
     // ---------- account management ----------
     users: (): UserRow[] => (db.prepare('SELECT id, username, totp_enabled, created_at, last_login FROM users ORDER BY username').all() as unknown as (Omit<UserRow, 'totp_enabled'> & { totp_enabled: number })[])
@@ -174,20 +196,35 @@ export function createAuth({ file }: { file: string }) {
       db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId); // new password signs everything out
       clearTickets(userId);
     },
-    deleteUser(userId: number) { clearTickets(userId); db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId); db.prepare('DELETE FROM users WHERE id = ?').run(userId); },
+    // Own password: the current one is required, with the same lockout as sign-in.
+    changePassword(userId: number, current: unknown, password: unknown) {
+      const u = userById(userId);
+      const key = `pw:${userId}`;
+      const lock = locked(key);
+      if (lock) throw fail(lock, 429);
+      if (!u || !checkPassword(current, u)) { failed(key); throw fail('Current password is wrong.', 403); }
+      fails.delete(key);
+      this.setPassword(userId, password);
+    },
+    deleteUser(userId: number) { clearTickets(userId); lastStep.delete(userId); db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId); db.prepare('DELETE FROM users WHERE id = ?').run(userId); },
     // MFA setup: a pending secret becomes active only after one correct code.
     startMfa(userId: number) {
       const u = userById(userId);
       if (!u) throw fail('No such user', 404);
       if (u.totp_enabled) throw fail('Two-factor authentication is already enabled. Disable it before setting it up again.', 409);
       clearTickets(userId);
+      lastStep.delete(userId); // new secret, new history
       const secret = base32(crypto.randomBytes(20));
       db.prepare('UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?').run(secret, userId);
       return { secret, uri: `otpauth://totp/Devdeck:${encodeURIComponent(u.username)}?secret=${secret}&issuer=Devdeck&digits=6&period=30` };
     },
     confirmMfa(userId: number, code: unknown) {
       const u = userById(userId);
-      if (!u?.totp_secret || !verifyTotp(u.totp_secret, code)) throw fail('Wrong code. Check the time on your phone and try again.');
+      const key = `mfa:${userId}`;
+      const lock = locked(key);
+      if (lock) throw fail(lock, 429);
+      if (!u || !codeOk(u, code)) { failed(key); throw fail('Wrong code. Check the time on your phone and try again.'); }
+      fails.delete(key);
       db.prepare('UPDATE users SET totp_enabled = 1 WHERE id = ?').run(userId);
     },
     disableMfa(userId: number) { clearTickets(userId); db.prepare('UPDATE users SET totp_secret = NULL, totp_enabled = 0 WHERE id = ?').run(userId); },
@@ -237,7 +274,7 @@ if (process.argv[1]?.endsWith('auth.ts') && process.argv.includes('--test')) {
   const uid = a.users()[0].id;
   const { secret } = a.startMfa(uid);
   assert.throws(() => a.confirmMfa(uid, '000000'), /Wrong code/);
-  a.confirmMfa(uid, totp(secret));
+  a.confirmMfa(uid, totp(secret, Date.now() - 30_000));
   const step1 = a.login('1.1.1.1', 'alex', 'password1');
   assert.ok('mfa' in step1 && !('token' in step1), 'password alone is not enough with MFA on');
   const ticket = 'ticket' in step1 ? step1.ticket : '';
@@ -247,10 +284,14 @@ if (process.argv[1]?.endsWith('auth.ts') && process.argv.includes('--test')) {
   const ticketB = 'ticket' in step1b ? step1b.ticket : '';
   assert.ok(tokenOf(a.loginMfa('1.1.1.1', ticketB, totp(secret))));
   assert.equal((a.loginMfa('1.1.1.1', ticketB, totp(secret)) as { status: number }).status, 401, 'ticket single use');
+  const step1c = a.login('1.1.1.1', 'alex', 'password1');
+  assert.equal((a.loginMfa('1.1.1.1', 'ticket' in step1c ? step1c.ticket : '', totp(secret)) as { status: number }).status, 401, 'a TOTP code works once');
 
   for (let i = 0; i < MAX_FAILS; i++) a.login('2.2.2.2', 'alex', 'bad');
   assert.equal((a.login('2.2.2.2', 'alex', 'password1') as { status: number }).status, 429);
 
+  assert.throws(() => a.changePassword(uid, 'wrong', 'password3'), /Current password/);
+  assert.ok(a.cookie('t', 1, true).endsWith('; Secure') && !a.cookie('t').includes('Secure'));
   assert.equal(a.sessions(uid).length, 2);
   a.setPassword(uid, 'password2');
   assert.equal(a.session({ headers: { cookie: `dd_session=${token}` } }), null, 'password change signs out');

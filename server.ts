@@ -10,7 +10,7 @@ import QRCode from 'qrcode';
 import { scanProject, pathKey } from './scan.ts';
 import * as git from './git.ts';
 import { createDb } from './db.ts';
-import { createAuth, isLoopback, lanAddresses, type Session } from './auth.ts';
+import { createAuth, isLoopback, isSecure, lanAddresses, type Session } from './auth.ts';
 import { checkProject, fillEnv } from './requirements.ts';
 import {
   config, save, publicConfig, rescan, cleanService, detectXampp, broadcast, clients, fail, isDir,
@@ -29,8 +29,13 @@ function snapshotRunning() {
   const now = runningScripts();
   if (JSON.stringify(now) !== JSON.stringify(config.resume || [])) { config.resume = now; save(); }
 }
-setInterval(snapshotRunning, 10_000);
+setInterval(() => { try { snapshotRunning(); } catch (e) { console.error('snapshot:', e); } }, 10_000);
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(sig, () => { snapshotRunning(); killAll(); process.exit(0); });
+// A crash must not orphan child processes: log, snapshot what was running, kill everything, exit.
+for (const ev of ['unhandledRejection', 'uncaughtException'] as const) process.on(ev, (e) => {
+  console.error(ev, e);
+  try { snapshotRunning(); killAll(); } finally { process.exit(1); }
+});
 
 // ---------- request helpers ----------
 type Body = Record<string, unknown>;
@@ -209,7 +214,7 @@ async function backupTick() {
   } catch (e) { result.push((e as Error).message); }
   save();
 }
-setInterval(backupTick, 60_000);
+setInterval(() => backupTick().catch(console.error), 60_000);
 
 // ---------- git summary for every project (sidebar + dashboard badges) ----------
 const repoOf = (projectId: unknown) => {
@@ -303,7 +308,11 @@ const api: Record<string, Route> = {
   'POST /api/open': ({ path: p, with: app }) => {
     const target = str(p);
     if (!knownPath(target)) throw fail('Unknown path');
-    if (app === 'code') execFile(CMD, ['/c', 'code', target], { windowsHide: true }, () => {});
+    if (app === 'code') {
+      // cmd.exe parses the path, so refuse its metacharacters rather than trying to escape them.
+      if (/[&^%|<>"]/.test(target)) throw fail('This path has characters that cannot be opened in VS Code.');
+      execFile(CMD, ['/c', 'code', target], { windowsHide: true }, () => {});
+    }
     else spawn(EXPLORER, [target], { detached: true, stdio: 'ignore' }).unref();
     return { ok: true };
   },
@@ -462,7 +471,12 @@ const api: Record<string, Route> = {
   },
   'POST /api/users/create': ({ username, password }) => { auth.createUser(username, password); return { ok: true }; },
   'POST /api/users/delete': ({ id }) => { auth.deleteUser(Number(id)); return { ok: true }; },
-  'POST /api/users/password': ({ id, password }, ctx) => { auth.setPassword(targetUser(id, ctx), password); return { ok: true }; },
+  'POST /api/users/password': ({ id, password, current }, ctx) => {
+    const uid = targetUser(id, ctx);
+    // Your own password needs the current one; the host PC may reset someone else's.
+    if (uid === (ctx.session as Session).userId) auth.changePassword(uid, current, password); else auth.setPassword(uid, password);
+    return { ok: true };
+  },
   'POST /api/users/mfa/start': async ({ id }, ctx) => {
     const { secret, uri } = auth.startMfa(targetUser(id, ctx));
     return { secret, qr: await QRCode.toString(uri, { type: 'svg', margin: 1 }) };
@@ -486,11 +500,17 @@ const api: Record<string, Route> = {
   },
   'POST /api/autostart':({ enabled }) => { setLoginAutostart(!!enabled); return { enabled: loginAutostart() }; },
   'POST /api/shortcut': async () => ({ path: await desktopShortcut() }),
+  'POST /api/remote-shell': ({ enabled }) => { config.allowRemoteShell = !!enabled; save(); return publicConfig(); },
 };
 
 // Things that act on the host PC's desktop (or manage other people's accounts) are refused from another machine.
 const LOCAL_ONLY = new Set(['POST /api/pick-folder', 'POST /api/open', 'POST /api/open-wt', 'POST /api/db/open-folder',
-  'POST /api/autostart', 'POST /api/resume', 'POST /api/shortcut', 'POST /api/users/create', 'POST /api/users/delete']);
+  'POST /api/autostart', 'POST /api/resume', 'POST /api/shortcut', 'POST /api/users/create', 'POST /api/users/delete',
+  'POST /api/folders', 'POST /api/remote-shell']);
+// Anything that runs commands (shell terminals, service commands, phpMyAdmin) is refused from another machine unless the host allows it.
+const REMOTE_SHELL = new Set(['POST /api/services', 'POST /api/services/remove']);
+const SHELL_OFF = 'Remote shell access is off. Turn on "allowRemoteShell" on the host PC to use this from another device.';
+const shellBlocked = (local: boolean) => !local && !config.allowRemoteShell;
 const PUBLIC = new Set(['/login.html', '/style.css']);
 const isPublic = (req: IncomingMessage, pathname: string) => req.method === 'GET' && (PUBLIC.has(pathname) || pathname.startsWith('/vendor/'));
 
@@ -531,7 +551,7 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
     if (auth.hasUsers()) return send(res, 403, { error: 'Setup is already done.' });
     try { auth.createUser(body.user, body.password); } catch (e) { return send(res, (e as HttpError).status || 400, { error: (e as Error).message }); }
     const r = auth.login(ip, body.user, body.password, req.headers['user-agent']);
-    if ('token' in r) res.setHeader('set-cookie', auth.cookie(r.token));
+    if ('token' in r) res.setHeader('set-cookie', auth.cookie(r.token, undefined, isSecure(req)));
     return send(res, 200, { ok: true });
   }
   if (req.method === 'POST' && (pathname === '/api/login' || pathname === '/api/login/mfa')) {
@@ -541,7 +561,7 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
     const r = pathname === '/api/login' ? auth.login(ip, body.user, body.password, agent) : auth.loginMfa(ip, body.ticket, body.code, agent);
     if ('error' in r) return send(res, r.status, { error: r.error });
     if ('mfa' in r) return send(res, 200, { mfa: true, ticket: r.ticket });
-    res.setHeader('set-cookie', auth.cookie(r.token));
+    res.setHeader('set-cookie', auth.cookie(r.token, undefined, isSecure(req)));
     return send(res, 200, { ok: true });
   }
   if (!session) {
@@ -550,11 +570,11 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
     if (pathname.startsWith('/api/')) return send(res, 401, { error: setup ? 'Create your account first' : 'Login required' });
     return redirect(res, '/login.html');
   }
-  if (pathname === '/phpmyadmin' || pathname.startsWith('/phpmyadmin/')) return proxyPma(req, res);
+  if (pathname === '/phpmyadmin' || pathname.startsWith('/phpmyadmin/')) return shellBlocked(local) ? send(res, 403, SHELL_OFF) : proxyPma(req, res);
   if (req.method === 'POST' && pathname === '/api/logout') {
     auth.logout(session.tokenHash);
     disconnectRevokedSessions();
-    res.setHeader('set-cookie', auth.cookie('', 0));
+    res.setHeader('set-cookie', auth.cookie('', 0, isSecure(req)));
     return send(res, 200, { ok: true });
   }
   if (req.method === 'GET' && pathname === '/api/me') {
@@ -566,6 +586,7 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
   }
   const key = `${req.method} ${pathname}`;
   if (!local && LOCAL_ONLY.has(key)) return send(res, 403, { error: 'Only available on the host PC.' });
+  if (REMOTE_SHELL.has(key) && shellBlocked(local)) return send(res, 403, { error: SHELL_OFF });
   if (req.method === 'GET' && pathname === '/api/icon') return serveIcon(res, url.searchParams.get('id'));
   const route = api[key];
   if (!route) return req.method === 'GET' ? serveStatic(res, pathname) : send(res, 404, 'not found');
@@ -603,9 +624,12 @@ wss.on('connection', (ws, req) => {
     if (!auth.session(req)) { disconnectRevokedSessions(); return; }
     let msg: ClientMsg;
     try { msg = JSON.parse(String(raw)); } catch { return; }
-    if (msg && typeof msg.t === 'string') void handle(msg, (message) => {
-      if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ t: 'error', message }));
-    });
+    if (!msg || typeof msg.t !== 'string') return;
+    const reply = (message: string) => { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ t: 'error', message })); };
+    // A shell (no script, not a service) is arbitrary command execution: spawning one or typing into one needs allowRemoteShell.
+    const term = msg.t === 'input' ? terms.get(msg.id) : undefined;
+    if (shellBlocked(isLoopback(req.socket.remoteAddress)) && ((msg.t === 'spawn' && !msg.script) || (term && !term.script && !term.serviceId))) return reply(SHELL_OFF);
+    void handle(msg, reply);
   });
   ws.on('error', () => ws.terminate());
   ws.on('close', () => { clients.delete(ws); socketSessions.delete(ws); });

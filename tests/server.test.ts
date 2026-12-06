@@ -143,7 +143,7 @@ test('password reset disconnects existing sockets and revokes HTTP sessions', as
   const ws = await openSocket();
   t.after(() => ws.terminate());
   const disconnected = closed(ws);
-  assert.equal((await request('/api/users/password', 'POST', { id: me.userId, password })).status, 200);
+  assert.equal((await request('/api/users/password', 'POST', { id: me.userId, password, current: password })).status, 200);
   await disconnected;
   assert.equal((await request('/api/config')).status, 401);
   await login();
@@ -187,4 +187,13 @@ test('removing a scanned project excludes it until restored; skipping requiremen
   config = await (await request('/api/projects/restore', 'POST', { path: project })).json();
   assert.deepEqual(config.excluded, []);
   assert.ok(config.projects.some((x: { id: string }) => x.id === p.id));
+});
+
+test('changing your own password needs the current one; allowRemoteShell is off until the host turns it on', async () => {
+  await login();
+  assert.equal((await request('/api/users/password', 'POST', { password: 'another-password' })).status, 403);
+  assert.equal((await request('/api/users/password', 'POST', { password: 'another-password', current: 'wrong-password' })).status, 403);
+  assert.ok(!(await (await request('/api/config')).json()).allowRemoteShell);
+  assert.equal((await (await request('/api/remote-shell', 'POST', { enabled: true })).json()).allowRemoteShell, true);
+  assert.equal((await request('/api/users/password', 'POST', { password: 'another-password', current: password })).status, 200);
 });

@@ -37,3 +37,17 @@ test('excluded folders stay out of scans, missing node_modules is still a projec
   assert.deepEqual(rest.map((p) => p.name), ['b']);
   assert.deepEqual(merge([{ ...all[0], skippedReqs: ['db'] }], all)[0].skippedReqs, ['db']);
 });
+
+test('unreachable manual folder keeps its settings; BOM in package.json is tolerated', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-scan-test-'));
+  t.after(() => { assert.equal(path.dirname(root), os.tmpdir()); fs.rmSync(root, { recursive: true, force: true }); });
+  fs.writeFileSync(path.join(root, 'package.json'), '﻿' + JSON.stringify({ scripts: { dev: 'x' } }));
+  const [p] = scanAll({ manual: [root] });
+  assert.deepEqual(p.apps[0].scripts, ['dev']);
+  const gone = path.join(root, 'unplugged');
+  const old = { ...p, id: gone, path: gone, name: 'Mine', bootStart: true };
+  const merged = merge([old], [], [gone]);
+  assert.equal(merged[0].name, 'Mine');
+  assert.equal(merged[0].missing, true);
+  assert.deepEqual(merge([old], [], []), []);
+});
