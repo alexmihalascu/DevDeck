@@ -3,7 +3,6 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile, spawn } from 'node:child_process';
 import { stripTypeScriptTypes } from 'node:module';
 import { WebSocketServer, type WebSocket } from 'ws';
 import QRCode from 'qrcode';
@@ -11,11 +10,12 @@ import { scanProject, pathKey } from './scan.ts';
 import * as git from './git.ts';
 import { createDb } from './db.ts';
 import { createDeploys } from './deploy.ts';
+import { pickFolder, openPath, openInVsCode, desktopShortcut, autostartEnabled, setAutostart, syncAutostart, type LaunchCtx } from './platform.ts';
 import { createAuth, isLoopback, isSecure, lanAddresses, type Session } from './auth.ts';
 import { checkProject, fillEnv } from './requirements.ts';
 import {
   config, save, publicConfig, rescan, cleanService, detectXampp, broadcast, clients, fail, isDir,
-  ROOT, DATA, PORT, HOST, POWERSHELL, CMD, EXPLORER, XAMPP, type HttpError,
+  ROOT, DATA, PORT, HOST, MYSQL_BIN, type HttpError,
 } from './core.ts';
 import {
   terms, meta, handle, startAll, restartProject, runningScripts, resumeScripts, neededServices, startService, killAll, checkHealth, listeningPids, openWt,
@@ -138,14 +138,6 @@ function serveIcon(res: ServerResponse, id: string | null) {
 }
 
 // ---------- host-PC helpers ----------
-// Modern Explorer-style picker: an OpenFileDialog that accepts a folder instead of a file.
-const PICK_PS = `Add-Type -AssemblyName System.Windows.Forms
-$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false }
-$d = New-Object System.Windows.Forms.OpenFileDialog -Property @{ ValidateNames = $false; CheckFileExists = $false; CheckPathExists = $true; FileName = 'Select this folder'; Title = 'Choose a project folder' }
-if ($d.ShowDialog($owner) -eq 'OK') { [Console]::OutputEncoding = [Text.Encoding]::UTF8; Split-Path $d.FileName }`;
-const pickFolder = () => new Promise<string | null>((resolve) => {
-  execFile(POWERSHELL, ['-NoProfile', '-STA', '-Command', PICK_PS], { windowsHide: true }, (err, out) => resolve(err ? null : out.trim() || null));
-});
 const knownPath = (p: string) => config.projects.some((x) => x.path === p || x.apps.some((a) => a.path === p)) || config.services.some((x) => x.cwd === p);
 // Only .env files the scan found inside a known project can be read or written.
 const envFile = (file: string) => {
@@ -163,45 +155,13 @@ function tail(file: string, bytes = 96_000) {
   } finally { fs.closeSync(fd); }
 }
 
-// ---------- start with Windows (current user, no admin) ----------
-const STARTUP_VBS = path.join(process.env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'Devdeck.vbs');
-const LAUNCHER = path.join(DATA, 'launch.vbs');
-// Starts Devdeck with no console window (a second copy exits on its own); the desktop one also opens the browser.
-// Uses node's absolute path so a changed PATH doesn't break it.
-function writeLauncher(file: string, openBrowser: boolean) {
-  const q = (s: string) => s.replaceAll('"', '""');
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, [
-    'Set sh = CreateObject("WScript.Shell")',
-    `sh.CurrentDirectory = "${q(ROOT)}"`,
-    `sh.Run """${q(process.execPath)}"" --disable-warning=ExperimentalWarning server.ts", 0, False`,
-    ...(openBrowser ? ['WScript.Sleep 1500', `sh.Run "http://localhost:${PORT}"`] : []),
-  ].join('\r\n'));
-}
-const loginAutostart = () => fs.existsSync(STARTUP_VBS);
-function setLoginAutostart(on: boolean) {
-  if (on) writeLauncher(STARTUP_VBS, false);
-  else fs.rmSync(STARTUP_VBS, { force: true });
-}
-// An existing autostart entry from the .js days must point at server.ts now.
-if (process.env.DEVDECK_AUTOSTART !== '0' && loginAutostart() && fs.readFileSync(STARTUP_VBS, 'utf8').includes('server.js')) setLoginAutostart(true);
-function desktopShortcut() {
-  writeLauncher(LAUNCHER, true);
-  const ps = (s: string) => s.replaceAll("'", "''");
-  return new Promise<string>((resolve, reject) => execFile(POWERSHELL, ['-NoProfile', '-Command', `
-    $desk = [Environment]::GetFolderPath('Desktop')
-    $l = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $desk 'Devdeck.lnk'))
-    $l.TargetPath = Join-Path $env:SystemRoot 'System32/wscript.exe'
-    $l.Arguments = '"${ps(LAUNCHER)}"'
-    $l.WorkingDirectory = '${ps(ROOT)}'
-    $l.IconLocation = (Join-Path $env:SystemRoot 'System32/imageres.dll') + ',109'
-    $l.Description = 'Start Devdeck and open it'
-    $l.Save()
-    Join-Path $desk 'Devdeck.lnk'`], { windowsHide: true }, (e, so, se) => e ? reject(new Error(se || e.message)) : resolve(so.trim())));
-}
+// ---------- start with the user's session (Windows Startup, macOS LaunchAgent, Linux autostart); platform.ts has the files ----------
+const LAUNCH: LaunchCtx = { node: process.execPath, root: ROOT, data: DATA, port: PORT };
+// An existing entry from an older Devdeck (or another node/folder) is rewritten to the current one.
+if (process.env.DEVDECK_AUTOSTART !== '0') syncAutostart(LAUNCH);
 
 // ---------- databases ----------
-const db = createDb({ dir: path.join(DATA, 'backups'), bin: () => XAMPP && path.join(XAMPP, 'mysql', 'bin'), creds: () => config.mysql });
+const db = createDb({ dir: path.join(DATA, 'backups'), bin: () => MYSQL_BIN, creds: () => config.mysql });
 
 // ---------- deployments ----------
 // Tell the configured URL how a deploy ended. `text` is Slack's field, `content` Discord's.
@@ -331,12 +291,8 @@ const api: Record<string, Route> = {
   'POST /api/open': ({ path: p, with: app }) => {
     const target = str(p);
     if (!knownPath(target)) throw fail('Unknown path');
-    if (app === 'code') {
-      // cmd.exe parses the path, so refuse its metacharacters rather than trying to escape them.
-      if (/[&^%|<>"]/.test(target)) throw fail('This path has characters that cannot be opened in VS Code.');
-      execFile(CMD, ['/c', 'code', target], { windowsHide: true }, () => {});
-    }
-    else spawn(EXPLORER, [target], { detached: true, stdio: 'ignore' }).unref();
+    if (app === 'code') openInVsCode(target);
+    else openPath(target);
     return { ok: true };
   },
   'POST /api/open-wt': ({ projectId }) => {
@@ -361,7 +317,7 @@ const api: Record<string, Route> = {
   },
   'POST /api/services/detect-xampp': ({ path: dir }) => {
     const found = detectXampp(dir ? path.resolve(str(dir)) : undefined);
-    if (!found.length) throw fail('XAMPP not found. Install it (apachefriends.org) or pick its folder.', 404);
+    if (!found.length) throw fail('XAMPP or MySQL/MariaDB not found. Install XAMPP (apachefriends.org) or MySQL, or pick the XAMPP folder.', 404);
     for (const svc of found) if (!config.services.some((x) => x.id === svc.id)) config.services.push(svc);
     save(); checkHealth();
     return config;
@@ -446,7 +402,7 @@ const api: Record<string, Route> = {
     }
     throw fail('Unknown fix');
   },
-  'POST /api/db/open-folder': () => { fs.mkdirSync(db.DIR, { recursive: true }); spawn(EXPLORER, [db.DIR], { detached: true, stdio: 'ignore' }).unref(); return { ok: true }; },
+  'POST /api/db/open-folder': () => { fs.mkdirSync(db.DIR, { recursive: true }); openPath(db.DIR); return { ok: true }; },
 
   // git
   'POST /api/git/status': async ({ projectId }) => {
@@ -540,8 +496,8 @@ const api: Record<string, Route> = {
     save();
     return publicConfig();
   },
-  'POST /api/autostart':({ enabled }) => { setLoginAutostart(!!enabled); return { enabled: loginAutostart() }; },
-  'POST /api/shortcut': async () => ({ path: await desktopShortcut() }),
+  'POST /api/autostart':({ enabled }) => { setAutostart(!!enabled, LAUNCH); return { enabled: autostartEnabled(LAUNCH) }; },
+  'POST /api/shortcut': async () => ({ path: await desktopShortcut(LAUNCH) }),
   'POST /api/remote-shell': ({ enabled }) => { config.allowRemoteShell = !!enabled; save(); return publicConfig(); },
 };
 
@@ -639,7 +595,7 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
     return send(res, 200, {
       local, user: session.user, userId: session.userId, hasUsers: auth.hasUsers(),
       mfa: !!auth.users().find((u) => u.id === session.userId)?.totp_enabled,
-      urls: lanAddresses().map((a) => `http://${a}:${PORT}`), hostname: os.hostname(), autostart: local ? loginAutostart() : null,
+      urls: lanAddresses().map((a) => `http://${a}:${PORT}`), hostname: os.hostname(), autostart: local ? autostartEnabled(LAUNCH) : null,
     });
   }
   const key = `${req.method} ${pathname}`;

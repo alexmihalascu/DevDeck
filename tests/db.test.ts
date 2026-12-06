@@ -8,14 +8,15 @@ import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import { createDb, parseBackup } from '../db.ts';
+import { EXE } from '../platform.ts';
 
 function fixture(t: TestContext, run: (name: string, args: string[], cb: (error: Error | null, out: string, stderr: string) => void) => void) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-db-test-'));
   const bin = path.join(dir, 'bin');
   fs.mkdirSync(bin);
-  for (const name of ['mysql', 'mysqldump']) fs.writeFileSync(path.join(bin, `${name}.exe`), '');
+  for (const name of ['mysql', 'mysqldump']) fs.writeFileSync(path.join(bin, `${name}${EXE}`), '');
   t.mock.method(childProcess, 'execFile', (file: string, args: string[], _options: unknown, cb: (error: Error | null, out: string, stderr: string) => void) => {
-    run(path.basename(file, '.exe'), args, cb);
+    run(path.basename(file, EXE), args, cb);
     return {};
   });
   syncBuiltinESMExports();

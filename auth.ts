@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
+import { restrict } from './platform.ts';
 import type { SessionRow, UserRow } from './types.ts';
 
 // Accounts + sessions in SQLite, passwords scrypt-hashed, optional TOTP (RFC 6238) second factor.
@@ -90,6 +91,7 @@ export function createAuth({ file }: { file: string }) {
     );
     PRAGMA foreign_keys = ON;
   `);
+  restrict(file); // sessions and password hashes: owner only (POSIX)
   // Only a hash of the token is stored: a copied database file cannot be used to log in.
   const tokenHash = (t: string) => crypto.createHash('sha256').update(t).digest('hex');
   // Failed-attempt counters by key: ip:<addr>, user:<name>, mfa:<userId>, pw:<userId>.

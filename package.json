@@ -27,7 +27,7 @@
     "@types/ws": "^8.18.2",
     "typescript": "^7.0.2"
   },
-  "description": "Local control panel for dev projects on Windows: terminals, services, databases, git, usage.",
+  "description": "Local control panel for dev projects on Windows, macOS and Linux: terminals, services, databases, git, usage.",
   "engines": {
     "node": ">=24"
   }

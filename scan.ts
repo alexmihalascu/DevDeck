@@ -144,11 +144,11 @@ export function scanProject(dir: string): Project {
   };
 }
 
-/** Comparison key for a folder path (case-insensitive on Windows, no trailing slash). */
-export const pathKey = (p: string) => { const r = path.resolve(p); return process.platform === 'win32' ? r.toLowerCase() : r; };
+/** Comparison key for a folder path (no trailing slash; case-insensitive on Windows and macOS, whose default volumes are, but not on Linux). */
+export const pathKey = (p: string, platform: NodeJS.Platform = process.platform) => { const r = path.resolve(p); return platform === 'win32' || platform === 'darwin' ? r.toLowerCase() : r; };
 
 export function scanAll({ roots = [], manual = [], excluded = [] }: { roots?: string[]; manual?: string[]; excluded?: string[] }): Project[] {
-  const seen = new Set(excluded.map(pathKey));
+  const seen = new Set(excluded.map((p) => pathKey(p)));
   const dirs = [...roots.flatMap(subdirs), ...manual].map((dir) => path.resolve(dir)).filter((dir) => {
     const key = pathKey(dir);
     if (seen.has(key)) return false;
@@ -162,7 +162,7 @@ export function scanAll({ roots = [], manual = [], excluded = [] }: { roots?: st
 export function merge(oldProjects: Project[] = [], fresh: Project[], manual: string[] = []): Project[] {
   const old = new Map(oldProjects.map((p) => [p.id, p]));
   // A manual folder that is temporarily unreachable (unplugged drive, network share) keeps its settings, marked missing.
-  const keys = new Set(manual.map(pathKey));
+  const keys = new Set(manual.map((p) => pathKey(p)));
   const gone = oldProjects.filter((o) => keys.has(pathKey(o.path)) && !fresh.some((p) => p.id === o.id) && !fs.existsSync(o.path))
     .map((o) => ({ ...o, missing: true }));
   return [...fresh, ...gone].map((p) => {
@@ -180,9 +180,17 @@ export function merge(oldProjects: Project[] = [], fresh: Project[], manual: str
 }
 
 // A service is only "up" when the program on its port is the one its command starts (IIS or Skype on :80 are not Apache).
-const LAUNCHERS = new Set(['cmd', 'powershell', 'pwsh', 'node', 'npm', 'npx', 'python', 'java', 'docker', 'wsl', 'wscript']);
+const LAUNCHERS = new Set(['cmd', 'powershell', 'pwsh', 'node', 'npm', 'npx', 'python', 'python3', 'java', 'docker', 'wsl', 'wscript', 'sh', 'bash', 'zsh', 'fish', 'env', 'sudo']);
+/** The program a command starts when it names one explicitly: "x.exe" anywhere, or an absolute path ("/opt/lampp/bin/mysqld"). Scripts and PATH lookups: null. */
+export function exeName(cmd: string): string | null {
+  const exe = cmd.match(/([\w.-]+)\.exe\b/i)?.[1];
+  if (exe) return exe.toLowerCase();
+  const m = cmd.match(/^(?:&\s*)?(?:'([^']+)'|"([^"]+)"|(\S+))/);
+  const first = m && (m[1] ?? m[2] ?? m[3]);
+  return first?.startsWith('/') ? path.posix.basename(first).toLowerCase() : null;
+}
 export function isForeign(cmd: string, owner: string | null | undefined): boolean {
-  const exe = cmd.match(/([\w.-]+)\.exe\b/i)?.[1].toLowerCase();
+  const exe = exeName(cmd);
   return !!(exe && owner && !LAUNCHERS.has(exe) && owner.toLowerCase() !== exe);
 }
 
@@ -193,6 +201,13 @@ if (process.argv[1]?.endsWith('scan.ts') && process.argv.includes('--test')) {
   assert.equal(isForeign(apache, null), false);
   assert.equal(isForeign('npm run dev', 'node'), false);
   assert.equal(isForeign('cmd.exe /c redis', 'redis-server'), false);
+  assert.equal(exeName("'/opt/lampp/bin/mysqld' --standalone"), 'mysqld');
+  assert.equal(isForeign("'/opt/lampp/bin/httpd' -DFOREGROUND", 'nginx'), true);
+  assert.equal(isForeign("'/opt/lampp/bin/httpd' -DFOREGROUND", 'httpd'), false);
+  assert.equal(isForeign('./start.sh', 'nginx'), false);
+  assert.equal(pathKey('/Foo/Bar', 'linux') === pathKey('/foo/bar', 'linux'), false);
+  assert.equal(pathKey('/Foo/Bar', 'darwin'), pathKey('/foo/bar', 'darwin'));
+  assert.equal(pathKey('/Foo/Bar', 'win32'), pathKey('/foo/bar', 'win32'));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-scan-'));
   const write = (rel: string, content: string) => {
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });

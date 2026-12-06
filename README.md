@@ -1,9 +1,9 @@
 # Devdeck
 
-A local control panel for your dev projects on Windows. Point it at the folder where you keep your code and every
-`package.json` becomes a one-click terminal; MySQL and phpMyAdmin from XAMPP show up as services.
+A local control panel for your dev projects on Windows, macOS and Linux. Point it at the folder where you keep your code and every
+`package.json` becomes a one-click terminal; MySQL and phpMyAdmin from XAMPP (or a MySQL/MariaDB on your PATH) show up as services.
 
-- **Projects:** scripts as buttons, real terminals in the browser (PowerShell via ConPTY + xterm.js), tabs or side by side, Start all / Stop all.
+- **Projects:** scripts as buttons, real terminals in the browser (your shell via a pty + xterm.js: PowerShell on Windows, `$SHELL` on macOS/Linux), tabs or side by side, Start all / Stop all.
 - **Requirements:** per project checklist (Node version, installed dependencies, needed services, `.env` vs `.env.example`, database) with one-click fixes.
 - **Usage:** CPU and memory charts for the whole PC and per project, uptime and a sparkline for every process.
 - **Services:** MySQL / Apache (phpMyAdmin) / any command, with port health, uptime even when started elsewhere, log viewer, Docker containers.
@@ -15,12 +15,42 @@ A local control panel for your dev projects on Windows. Point it at the folder w
 
 Needs Node.js 24+ (TypeScript runs natively, no build step).
 
+| | Windows | macOS | Linux |
+|---|---|---|---|
+| Terminals | PowerShell | `$SHELL` (login shell), else bash | `$SHELL`, else bash |
+| Port and CPU/RAM stats | built in | `lsof`, `ps` (preinstalled) | `ss` (iproute2) or `lsof`, `ps` |
+| Folder picker ("Browse") | built in | built in (`osascript`) | `zenity` or `kdialog` |
+| Open folder / VS Code / terminal | Explorer / `code` / Windows Terminal | `open` / `code` / Terminal.app | `xdg-open` / `code` / `x-terminal-emulator`, gnome-terminal, konsole or xterm |
+| MySQL, phpMyAdmin | XAMPP | XAMPP, or `mysqld` on PATH | XAMPP (`/opt/lampp`), or `mysqld`/`mariadbd` on PATH |
+| Start at login | Startup folder | LaunchAgent | `~/.config/autostart` |
+| Start at boot | `npm run boot-task` | see below | see below |
+
+The native `node-pty` build ships prebuilt binaries for all three; on Linux without one you need `make`, `g++` and Python.
+
 ```sh
 npm install
 npm start          # http://localhost:4321
 ```
 
-The first visit on the host PC creates your account. Settings has "Start with Windows" and a desktop shortcut.
+The first visit on the host PC creates your account. Settings has "Start at login" and a desktop shortcut (`.lnk`, `.command` or `.desktop`).
+
+### Start at boot, before anyone signs in
+
+- **Windows:** `npm run boot-task` (Task Scheduler, asks for admin once).
+- **Linux:** a systemd user unit, e.g. `~/.config/systemd/user/devdeck.service`, then `systemctl --user enable --now devdeck` and `loginctl enable-linger $USER` so it runs without a login:
+  ```ini
+  [Unit]
+  Description=Devdeck
+  [Service]
+  WorkingDirectory=/path/to/devdeck
+  ExecStart=/path/to/node --disable-warning=ExperimentalWarning server.ts
+  Restart=on-failure
+  [Install]
+  WantedBy=default.target
+  ```
+- **macOS:** the login toggle installs `~/Library/LaunchAgents/com.devdeck.app.plist`; macOS has no per-user start before login without a LaunchDaemon (`/Library/LaunchDaemons`, needs root).
+
+MySQL from XAMPP on macOS/Linux is usually owned by root; Devdeck starts `mysqld`/`httpd` as you, so either fix the ownership of that folder or start those services yourself (Devdeck still shows them, backs up and stops them).
 
 | Script | What it does |
 |---|---|
@@ -29,7 +59,7 @@ The first visit on the host PC creates your account. Settings has "Start with Wi
 | `npm run typecheck` | `tsc` for the server and the browser code |
 | `npm run reset -- <user> <new password>` | locked out: new password, MFA off |
 
-Everything Devdeck stores (config, accounts, backups) lives in `data/`, which is not part of the repository.
+Everything Devdeck stores (config, accounts, backups) lives in `data/`, which is not part of the repository. On macOS/Linux `devdeck.db` and `config.json` are created with owner-only (0600) permissions.
 
 ## Security notes
 

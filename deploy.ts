@@ -4,7 +4,8 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import * as git from './git.ts';
-import { POWERSHELL, fail } from './core.ts';
+import { fail } from './core.ts';
+import { shellSpec, restrict } from './platform.ts';
 import type { Deployment, Project } from './types.ts';
 
 const PMS = ['npm', 'pnpm', 'yarn', 'bun'];
@@ -41,6 +42,7 @@ export function createDeploys(d: Deps) {
     );
     CREATE INDEX IF NOT EXISTS deployments_project ON deployments (project, id DESC);
   `);
+  restrict(d.file);
   // A restart in the middle of a deploy leaves a row that would stay "running" forever.
   db.prepare("UPDATE deployments SET status = 'failed', ended = ?, log = log || 'Devdeck stopped during this deploy.\n' WHERE status = 'running'").run(Date.now());
 
@@ -59,8 +61,8 @@ export function createDeploys(d: Deps) {
   const install = (cwd: string, pm: string) => new Promise<string>((resolve, reject) => {
     if (!PMS.includes(pm)) return resolve('');
     // npm & co are .cmd shims on Windows (need PowerShell); on macOS/Linux a plain sh does it. pm comes from the PMS allowlist above.
-    const [sh, args] = process.platform === 'win32' ? [POWERSHELL, ['-NoProfile', '-Command', `${pm} install`]] : ['/bin/sh', ['-c', `${pm} install`]];
-    execFile(sh, args, { cwd, windowsHide: true, timeout: 600_000, maxBuffer: 8 << 20 },
+    const { file, args } = shellSpec(`${pm} install`, 'exec');
+    execFile(file, args, { cwd, windowsHide: true, timeout: 600_000, maxBuffer: 8 << 20 },
       (err, out, errOut) => err ? reject(new Error(`${pm} install failed: ${tail(errOut || out || err.message)}`)) : resolve(tail(out)));
   });
 

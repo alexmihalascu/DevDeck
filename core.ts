@@ -1,9 +1,9 @@
 // Shared state and helpers: paths, config on disk, project scan, broadcasting to browsers.
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
 import type { WebSocket } from 'ws';
-import { scanAll, merge } from './scan.ts';
+import { scanAll, merge, pathKey } from './scan.ts';
+import { detectStack, restrict } from './platform.ts';
 import type { App, Config, Project, PublicConfig, ServerMsg, Service } from './types.ts';
 
 export const ROOT = import.meta.dirname;
@@ -13,21 +13,10 @@ export const PORT = Number(process.env.PORT) || 4321;
 // Listens on the network, but nothing past the login gate answers until you sign in.
 export const HOST = process.env.HOST || '0.0.0.0';
 
-// Absolute paths: a same-named exe inside a project folder must never be picked up.
-const WINDIR = process.env.SystemRoot || 'C:/Windows';
-export const SYS = path.join(WINDIR, 'System32');
-export const POWERSHELL = path.join(SYS, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-export const TASKKILL = path.join(SYS, 'taskkill.exe');
-export const CMD = path.join(SYS, 'cmd.exe');
-export const EXPLORER = path.join(WINDIR, 'explorer.exe');
-
 export type HttpError = Error & { status: number };
 export const fail = (message: string, status = 400): HttpError => Object.assign(new Error(message), { status });
 export const isDir = (p: string) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
-/** Run a program, resolve with stdout ('' on failure). Never throws. */
-export const run = (file: string, args: string[]) => new Promise<string>((resolve) =>
-  execFile(file, args, { windowsHide: true, maxBuffer: 8 << 20 }, (_e, out) => resolve(out || '')));
-export const psQuote = (s: string) => `'${s.replaceAll("'", "''")}'`;
+export { run } from './platform.ts';
 
 // ---------- config ----------
 const CONFIG_FILE = path.join(DATA, 'config.json');
@@ -43,6 +32,7 @@ export const save = () => {
   fs.mkdirSync(DATA, { recursive: true });
   const tmp = `${CONFIG_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(config, null, 2));
+  restrict(tmp); // holds the MySQL password and deploy secrets
   try { fs.copyFileSync(CONFIG_FILE, `${CONFIG_FILE}.bak`); } catch {}
   fs.renameSync(tmp, CONFIG_FILE);
 };
@@ -53,13 +43,10 @@ export const publicConfig = (): PublicConfig => {
     deploy: { hooks: Object.keys(deploy?.secrets || {}), notify: !!deploy?.notifyUrl } };
 };
 
-// ---------- XAMPP: used for MySQL + phpMyAdmin ----------
-const XAMPP_DIRS = ['C:\\xampp', 'D:\\xampp', 'C:\\Program Files\\xampp'];
-export function findXampp(dir?: string): string | null {
-  return [dir, ...XAMPP_DIRS].filter((d): d is string => !!d)
-    .find((d) => fs.existsSync(path.join(d, 'xampp-control.exe')) || fs.existsSync(path.join(d, 'mysql', 'bin', 'mysqld.exe'))) || null;
-}
-export const XAMPP = findXampp();
+// ---------- MySQL + phpMyAdmin: XAMPP, or a MySQL/MariaDB on PATH (see platform.ts) ----------
+const STACK = detectStack();
+export const XAMPP = STACK.root;
+export const MYSQL_BIN = STACK.mysqlBin;
 
 export const cleanService = (b: Partial<Record<keyof Service, unknown>>): Service => ({
   id: typeof b.id === 'string' && b.id ? b.id : `svc-${Date.now().toString(36)}`,
@@ -74,32 +61,17 @@ export const cleanService = (b: Partial<Record<keyof Service, unknown>>): Servic
 });
 
 export function detectXampp(dir?: string): Service[] {
-  const base = findXampp(dir);
-  if (!base) return [];
-  const j = (...p: string[]) => path.join(base, ...p);
-  const found: Partial<Service>[] = [];
-  if (fs.existsSync(j('mysql', 'bin', 'mysqld.exe'))) found.push({
-    id: 'xampp-mysql', name: 'MySQL', cwd: j('mysql'), port: 3306, url: fs.existsSync(j('phpMyAdmin')) ? '/phpmyadmin/' : '',
-    cmd: `& '${j('mysql', 'bin', 'mysqld.exe')}' --defaults-file='${j('mysql', 'bin', 'my.ini')}' --standalone`,
-    stopCmd: `& '${j('mysql', 'bin', 'mysqladmin.exe')}' -u root shutdown`,
-    logs: [j('mysql', 'data', 'mysql_error.log')],
-  });
-  if (fs.existsSync(j('apache', 'bin', 'httpd.exe'))) found.push({
-    id: 'xampp-apache', name: 'phpMyAdmin', cwd: j('apache'), port: 80, url: '/phpmyadmin/',
-    cmd: `& '${j('apache', 'bin', 'httpd.exe')}'`, stopCmd: '',
-    logs: [j('apache', 'logs', 'error.log'), j('apache', 'logs', 'access.log')],
-  });
-  return found.map(cleanService);
+  return detectStack(dir).services.map(cleanService);
 }
 
 // ---------- projects ----------
 const XAMPP_SAMPLES = new Set(['dashboard', 'img', 'webalizer', 'xampp']);
 export function rescan() {
-  const htdocs = XAMPP && path.join(XAMPP, 'htdocs').toLowerCase();
+  const htdocs = XAMPP && pathKey(path.join(XAMPP, 'htdocs'));
   config.projects = merge(config.projects, scanAll(config)
-    .filter((p) => p.id.toLowerCase() !== ROOT.toLowerCase()) // Devdeck itself is not a project
-    .filter((p) => !(htdocs && path.dirname(p.path).toLowerCase() === htdocs && XAMPP_SAMPLES.has(p.name.toLowerCase())))
-    .map((p) => htdocs && p.path.toLowerCase().startsWith(htdocs + path.sep)
+    .filter((p) => pathKey(p.id) !== pathKey(ROOT)) // Devdeck itself is not a project
+    .filter((p) => !(htdocs && pathKey(path.dirname(p.path)) === htdocs && XAMPP_SAMPLES.has(p.name.toLowerCase())))
+    .map((p) => htdocs && pathKey(p.path).startsWith(htdocs + path.sep)
       ? { ...p, url: `http://localhost/${p.path.slice(htdocs.length + 1).replaceAll('\\', '/')}/` } : p), config.manual);
   save();
 }

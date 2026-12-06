@@ -2,15 +2,14 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { findExe } from './platform.ts';
 import type { GitCommit, GitFile, GitStatus } from './types.ts';
 
 const fail = (message: string, status = 400) => Object.assign(new Error(message), { status });
 
 // Windows looks in the child's cwd before PATH, so a git.exe inside a project folder would win.
 // Resolve the real binary from PATH once instead.
-export const findExe = (name: string): string | null => (process.env.PATH || '').split(path.delimiter)
-  .map((d) => path.join(d.replace(/"/g, ''), process.platform === 'win32' ? `${name}.exe` : name))
-  .find((f) => path.isAbsolute(f) && fs.existsSync(f)) || null;
+export { findExe };
 const GIT = findExe('git');
 
 // Every git call goes through execFile (no shell), so paths and messages are never parsed as commands.

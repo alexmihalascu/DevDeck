@@ -1,15 +1,13 @@
 // Everything that runs: terminals (scripts, shells, services), port health, CPU/RAM, Docker.
 import os from 'node:os';
-import fs from 'node:fs';
-import path from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import pty, { type IPty } from '@lydell/node-pty';
-import { readScripts, runCmd, installState, PMS, isForeign } from './scan.ts';
-import { findExe } from './git.ts';
+import { readScripts, runCmd, installState, PMS, isForeign, exeName } from './scan.ts';
 import {
-  config, save, findApp, broadcast, clients, isDir, run, psQuote,
-  ROOT, SYS, POWERSHELL, TASKKILL,
-} from './core.ts';
+  shellSpec, quoteArg, runShell, runShellSync, killTree as killProcessTree, killTreeSync, listeningPids, processInfo, processTable,
+  findExe, dockerFallback, openTerminal,
+} from './platform.ts';
+import { config, save, findApp, broadcast, clients, isDir, ROOT } from './core.ts';
 import type { ClientMsg, DockerContainer, Project, DockerState, Health, History, Machine, PackageManager, PortOwner, Stats, TermMeta } from './types.ts';
 
 const BUF_LIMIT = 200_000;
@@ -58,11 +56,12 @@ export const meta = (r: Term): TermMeta => ({
 const CONFLICT_RE = /EADDRINUSE[^\n]*?:(\d{2,5})|address already in use[^\n]*?:(\d{2,5})|port (\d{2,5}) is (?:already )?in use/i;
 const PORT_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})/;
 const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)/g, '');
-const scriptCmd = (pm: PackageManager, script: string) => runCmd(pm, script).map((x, i) => i === 2 ? psQuote(x) : x).join(' ');
+const scriptCmd = (pm: PackageManager, script: string) => runCmd(pm, script).map((x, i) => i === 2 ? quoteArg(x) : x).join(' ');
 
 function startPty(rec: Term) {
   const cmd = rec.cmd || (rec.script && rec.pm ? scriptCmd(rec.pm, rec.script) : '');
-  const p = pty.spawn(POWERSHELL, cmd ? ['-NoLogo', '-Command', cmd] : ['-NoLogo'], {
+  const { file, args } = shellSpec(cmd, 'pty');
+  const p = pty.spawn(file, args, {
     name: 'xterm-256color', cols: rec.cols || 120, rows: rec.rows || 30, cwd: rec.cwd,
     env: { ...process.env, FORCE_COLOR: '1' },
   });
@@ -134,14 +133,14 @@ function spawnTerm(appId: string, script: string | null) {
   try { startPty(rec); } catch (e) { terms.delete(rec.id); throw e; } // e.g. missing cwd: no ghost tab
 }
 
-// Windows: killing the shell leaves node.exe children holding ports, so kill the whole tree.
-const forceKill = (rec: Term) => rec.pty && execFile(TASKKILL, ['/T', '/F', '/PID', String(rec.pty.pid)], () => {});
+// Killing the shell leaves its children (node, vite, ...) holding ports, so kill the whole tree.
+const forceKill = (rec: Term) => rec.pty && killProcessTree(rec.pty.pid);
 function killTree(rec: Term) {
   if (!rec.pty) return;
   rec.killed = true;
   // Services like MySQL get a graceful stop command first; hard kill only if it hangs.
   if (!rec.stopCmd) { forceKill(rec); return; }
-  execFile(POWERSHELL, ['-NoProfile', '-Command', rec.stopCmd], { windowsHide: true, cwd: rec.cwd }, () => {});
+  runShell(rec.stopCmd, { cwd: rec.cwd }, () => {});
   clearTimeout(rec.forceKill);
   rec.forceKill = setTimeout(() => forceKill(rec), 15000);
 }
@@ -173,11 +172,10 @@ export function restartService(serviceId: string): Promise<void> {
     await checkHealth();
     const owner = svc.port && health[svc.port];
     if (owner) {
-      const expected = svc.cmd.match(/([\w.-]+)\.exe\b/i)?.[1].toLowerCase();
+      const expected = exeName(svc.cmd);
       if (owner.foreign || !owner.name || !expected || owner.name.toLowerCase() !== expected) throw new Error(`Port ${svc.port} belongs to another or unidentified process. Restart refused.`);
       if (!svc.stopCmd || !svc.port) throw new Error('An external service needs a stop command and a port to restart.');
-      await new Promise<void>((resolve, reject) => execFile(POWERSHELL, ['-NoProfile', '-Command', svc.stopCmd],
-        { windowsHide: true, cwd: isDir(svc.cwd) ? svc.cwd : ROOT, timeout: 15000 },
+      await new Promise<void>((resolve, reject) => runShell(svc.stopCmd, { cwd: isDir(svc.cwd) ? svc.cwd : ROOT, timeout: 15000 },
         (err, _out, stderr) => err ? reject(new Error(stderr.trim() || err.message)) : resolve()));
       let stopped = false;
       for (let i = 0; i < 60; i++) {
@@ -199,8 +197,8 @@ export function killAll() {
   for (const rec of terms.values()) {
     if (!rec.pty) continue;
     // Services like MySQL get their graceful stop command first, so shutdown never corrupts data.
-    if (rec.stopCmd) try { execFileSync(POWERSHELL, ['-NoProfile', '-Command', rec.stopCmd], { stdio: 'ignore', windowsHide: true, cwd: rec.cwd, timeout: 10000 }); } catch {}
-    try { execFileSync(TASKKILL, ['/T', '/F', '/PID', String(rec.pty.pid)], { stdio: 'ignore' }); } catch {}
+    if (rec.stopCmd) try { runShellSync(rec.stopCmd, { cwd: rec.cwd, timeout: 10000 }); } catch {}
+    killTreeSync(rec.pty.pid);
   }
 }
 
@@ -308,12 +306,12 @@ export const handlers: { [K in ClientMsg['t']]: Handler<K> } = {
     if (rec) { rec.restart = false; return killTree(rec); }
     // Started outside Devdeck (e.g. XAMPP panel): only a graceful stop command can reach it.
     const svc = config.services.find((s) => s.id === serviceId);
-    if (svc?.stopCmd) execFile(POWERSHELL, ['-NoProfile', '-Command', svc.stopCmd], { windowsHide: true, cwd: isDir(svc.cwd) ? svc.cwd : ROOT }, () => checkHealth());
+    if (svc?.stopCmd) runShell(svc.stopCmd, { cwd: isDir(svc.cwd) ? svc.cwd : ROOT }, () => checkHealth());
   },
   install: ({ appId }) => installApp(appId),
   // Only a process that currently owns a port Devdeck watches can be killed this way.
   killPid: ({ pid }) => {
-    if (Object.values(health).some((h) => h && h.pid === pid)) execFile(TASKKILL, ['/T', '/F', '/PID', String(pid)], () => setTimeout(checkHealth, 500));
+    if (Object.values(health).some((h) => h && h.pid === pid)) killProcessTree(pid, () => setTimeout(checkHealth, 500));
   },
   docker: ({ action, id }) => dockerAction(action, id),
 };
@@ -336,24 +334,12 @@ export async function handle(msg: ClientMsg, onError: (message: string) => void 
 
 // ---------- port health: who listens, since when (works for things started outside Devdeck too) ----------
 export let health: Health = {};
-export async function listeningPids(): Promise<Record<string, number>> {
-  const map: Record<string, number> = {};
-  for (const line of (await run(path.join(SYS, 'NETSTAT.EXE'), ['-ano', '-p', 'TCP'])).split('\n')) {
-    const m = line.match(/^\s*TCP\s+\S+:(\d+)\s+(?:0\.0\.0\.0|\[::\]):0\s+\S+\s+(\d+)/); // foreign address of a listener; the state word is localized
-    if (m) map[m[1]] ??= Number(m[2]);
-  }
-  return map;
-}
+export { listeningPids };
 const procCache = new Map<number, Omit<PortOwner, 'pid'>>();
 async function procInfo(pids: number[]) {
   const missing = pids.filter((p) => !procCache.has(p));
   if (!missing.length) return;
-  const out = await run(POWERSHELL, ['-NoProfile', '-Command',
-    `Get-Process -Id ${missing.join(',')} -ErrorAction SilentlyContinue | % { "$($_.Id)|$($_.ProcessName)|$(([DateTimeOffset]$_.StartTime).ToUnixTimeMilliseconds())" }`]);
-  for (const l of out.trim().split(/\r?\n/)) {
-    const [pid, name, at] = l.split('|');
-    if (pid) procCache.set(Number(pid), { name, startedAt: Number(at) || null });
-  }
+  for (const [pid, info] of await processInfo(missing)) procCache.set(pid, info);
   for (const p of missing) if (!procCache.has(p)) procCache.set(p, { name: null, startedAt: null });
 }
 // Reads the OS listening table instead of connecting: a TCP probe would spam MySQL's log with aborted connections.
@@ -442,15 +428,8 @@ async function refreshStatsNow() {
   }
   const next: Stats = {};
   if (Object.keys(roots).length) {
-    const out = await run(POWERSHELL, ['-NoProfile', '-Command',
-      'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId),$($_.ParentProcessId),$($_.WorkingSetSize),$($_.KernelModeTime + $_.UserModeTime)" }']);
-    const procs = new Map<number, { mem: number; cpu: number }>(), kids = new Map<number, number[]>();
-    for (const line of out.split(/\r?\n/)) {
-      const [pid, ppid, mem, cpu] = line.split(',').map(Number);
-      if (!pid) continue;
-      procs.set(pid, { mem, cpu });
-      if (pid !== ppid) kids.set(ppid, [...(kids.get(ppid) || []), pid]);
-    }
+    const procs = await processTable(), kids = new Map<number, number[]>();
+    for (const [pid, { ppid }] of procs) if (pid !== ppid) kids.set(ppid, [...(kids.get(ppid) || []), pid]);
     const cores = os.cpus().length;
     for (const [key, pid] of Object.entries(roots)) {
       const u = treeUsage(pid, procs, kids);
@@ -476,8 +455,7 @@ export const statsHistory = (): History => history;
 
 // ---------- Docker (only when the CLI is installed) ----------
 // PATH of an already running Devdeck may predate the Docker install, so also check the default location.
-export const DOCKER = findExe('docker')
-  || [path.join(process.env.ProgramFiles || 'C:/Program Files', 'Docker', 'Docker', 'resources', 'bin', 'docker.exe')].find((f) => fs.existsSync(f)) || null;
+export const DOCKER = findExe('docker') || dockerFallback();
 export let docker: DockerState = { available: !!DOCKER, running: false, containers: [] };
 export async function refreshDocker() {
   if (!DOCKER) return;
@@ -504,17 +482,11 @@ export function dockerLogs(id: string) {
 }
 setInterval(() => refreshDocker().catch(() => {}), 5000).unref();
 
-// ---------- Windows Terminal ----------
+// ---------- external terminal: Windows Terminal / Terminal.app / the Linux terminal emulator ----------
 export function openWt(projectId: string): boolean {
   const p = config.projects.find((x) => x.id === projectId);
   const apps = p?.apps.filter((a): a is typeof a & { autostart: string } => !!a.autostart && PMS.includes(a.pm)) || [];
   if (!p || !apps.length) return false;
-  const args = ['-w', p.name.replace(/[^\w.-]/g, '_')];
-  const esc = (x: string) => x.replaceAll(';', '\\;'); // wt splits its argv on ';' and names/folders may contain one
-  apps.forEach((a, i) => {
-    if (i) args.push(';');
-    args.push('new-tab', '--title', esc(`${p.name} / ${a.name}`), '-d', esc(a.path), 'powershell', '-NoExit', '-Command', esc(scriptCmd(a.pm, a.autostart)));
-  });
-  execFile('wt.exe', args, { windowsHide: false }, () => {});
+  openTerminal(p.name, apps.map((a) => ({ title: `${p.name} / ${a.name}`, cwd: a.path, cmd: scriptCmd(a.pm, a.autostart) })));
   return true;
 }

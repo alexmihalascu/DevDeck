@@ -70,7 +70,7 @@ test('service restart uses edited configuration and close cancels a pending rest
   assert.equal(terms.size, 0);
 });
 
-test('Windows Terminal args escape ";" in names and paths so a project cannot add wt subcommands', (t) => {
+test('Windows Terminal args escape ";" in names and paths so a project cannot add wt subcommands', { skip: process.platform !== 'win32' }, (t) => {
   const original = config.projects;
   let args: string[] = [];
   t.mock.method(childProcess, 'execFile', (_file: string, a: string[]) => { args = a; return {}; });

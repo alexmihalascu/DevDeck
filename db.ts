@@ -5,6 +5,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { execFile, spawn } from 'node:child_process';
+import { EXE } from './platform.ts';
 import type { BackupFile, DbInfo } from './types.ts';
 
 const SYSTEM = new Set(['information_schema', 'performance_schema', 'mysql', 'sys', 'phpmyadmin', 'test']);
@@ -24,12 +25,12 @@ export const parseBackup = (file: string) => {
 
 interface DbOptions { dir: string; bin: () => string | null; creds: () => { user?: string; password?: string } }
 
-// MySQL/MariaDB backups through XAMPP's own mysqldump/mysql binaries. Password goes via MYSQL_PWD, never argv.
+// MySQL/MariaDB backups through the install's own mysqldump/mysql binaries (XAMPP, or the package manager's). Password goes via MYSQL_PWD, never argv.
 export function createDb({ dir, bin, creds }: DbOptions) {
   const exe = (name: string) => {
     const b = bin();
-    const f = b && path.join(b, `${name}.exe`);
-    if (!f || !fs.existsSync(f)) throw fail('MySQL tools not found. Is XAMPP installed?', 404);
+    const f = b && path.join(b, `${name}${EXE}`);
+    if (!f || !fs.existsSync(f)) throw fail('MySQL tools not found. Install XAMPP or MySQL/MariaDB.', 404);
     return f;
   };
   const env = () => ({ ...process.env, MYSQL_PWD: creds().password || '' });
