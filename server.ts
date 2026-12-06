@@ -179,6 +179,7 @@ const deploys = createDeploys({
   restart: restartProject,
   notify: notifyDeploy,
   changed: (projectId) => broadcast({ t: 'deploy', projectId }),
+  buildScript: (id) => config.deploy?.build?.[id],
   secrets: () => (config.deploy ||= { secrets: {} }).secrets,
   saveSecrets: save,
 });
@@ -286,6 +287,23 @@ const api: Record<string, Route> = {
     } else if (!config.roots.includes(dir)) config.roots.push(dir);
     rescan();
     return config;
+  },
+  // Clone a repository into data/apps and add it as a project. It runs code from the repo (install), so it needs the same permission as a shell.
+  'POST /api/deploy/clone': async ({ url }) => {
+    const u = str(url).trim();
+    if (!git.cloneUrlOk(u)) throw fail('Use an https://, ssh:// or git@host:path address.');
+    const apps = path.join(DATA, 'apps');
+    fs.mkdirSync(apps, { recursive: true });
+    const base = git.repoDirName(u);
+    let dest = path.join(apps, base);
+    for (let i = 2; fs.existsSync(dest); i++) dest = path.join(apps, `${base}-${i}`);
+    await git.clone(u, dest);
+    if (!scanProject(dest).apps.length) { fs.rmSync(dest, { recursive: true, force: true }); throw fail('Cloned, but there is no package.json in it.'); }
+    config.manual.push(dest);
+    rescan();
+    const p = config.projects.find((x) => pathKey(x.path) === pathKey(dest));
+    for (const a of p?.apps || []) if (a.install && a.install !== 'ok') void handle({ t: 'install', appId: a.id });
+    return { projectId: p?.id || null };
   },
   'POST /api/pick-folder': async () => ({ path: await pickFolder() }),
   'POST /api/open': ({ path: p, with: app }) => {
@@ -452,6 +470,17 @@ const api: Record<string, Route> = {
     const hook = `/hooks/deploy/${encodeURIComponent(id)}`;
     return { secret: deploys.secret(id, !!rotate), urls: lanAddresses().map((a) => `http://${a}:${PORT}${hook}`) };
   },
+  // Which npm script a deploy runs after the code changed: one that really exists in the project, or empty for none.
+  'POST /api/deploy/build': ({ projectId, script }) => {
+    const p = config.projects.find((x) => x.id === str(projectId));
+    if (!p) throw fail('Unknown project', 404);
+    const s = str(script).trim();
+    if (s && !p.apps.some((a) => a.scripts.includes(s))) throw fail(`No app in this project has a "${s}" script.`);
+    const b = ((config.deploy ||= { secrets: {} }).build ||= {});
+    if (s) b[p.id] = s; else delete b[p.id];
+    save();
+    return publicConfig();
+  },
   'POST /api/deploy/notify': ({ url }) => {
     const u = str(url).trim();
     if (u && !/^https?:\/\/\S+$/i.test(u)) throw fail('Use an http(s) address.');
@@ -506,7 +535,7 @@ const LOCAL_ONLY = new Set(['POST /api/pick-folder', 'POST /api/open', 'POST /ap
   'POST /api/autostart', 'POST /api/resume', 'POST /api/shortcut', 'POST /api/users/create', 'POST /api/users/delete',
   'POST /api/folders', 'POST /api/remote-shell', 'POST /api/deploy/hook', 'POST /api/deploy/notify']);
 // Anything that runs commands (shell terminals, service commands, phpMyAdmin) is refused from another machine unless the host allows it.
-const REMOTE_SHELL = new Set(['POST /api/services', 'POST /api/services/remove']);
+const REMOTE_SHELL = new Set(['POST /api/services', 'POST /api/services/remove', 'POST /api/deploy/clone']);
 const SHELL_OFF = 'Remote shell access is off. Turn on "allowRemoteShell" on the host PC to use this from another device.';
 const shellBlocked = (local: boolean) => !local && !config.allowRemoteShell;
 const PUBLIC = new Set(['/login.html', '/style.css']);

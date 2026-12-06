@@ -213,6 +213,6 @@ test('deploy webhook needs a valid signature, no session; secrets never reach th
   assert.equal(signedIn.status, 200);
   cookie = signedIn.headers.get('set-cookie')!.split(';')[0];
   const cfg = await (await request('/api/config')).json();
-  assert.deepEqual(Object.keys(cfg.deploy).sort(), ['hooks', 'notify']);
+  assert.deepEqual(Object.keys(cfg.deploy).sort(), ['build', 'hooks', 'notify']);
   assert.equal(JSON.stringify(cfg).includes('secret'), false);
 });

@@ -95,6 +95,17 @@ export const remote = (dir: string, action: string) => {
   return git(dir, [...REMOTE[action as keyof typeof REMOTE]], { timeout: 120_000 }).then((out) => out || `${action}: done`);
 };
 
+// Only well-formed remote addresses: never an option (leading "-"), a git "ext::" command or a local path.
+const CLONE_URL = /^(?:https?:\/\/|ssh:\/\/|git:\/\/|[\w.-]+@[\w.-]+:)[^\s'"`$;|&<>]+$/;
+export const cloneUrlOk = (url: string) => CLONE_URL.test(url);
+/** Folder name for a clone: the last part of the address, safe on every OS. */
+export const repoDirName = (url: string) => (url.replace(/\/+$/, '').split(/[\/:]/).pop() || 'repo').replace(/\.git$/i, '').replace(/[^\w.-]/g, '_').replace(/^\.+/, '') || 'repo';
+/** git clone into dest (its parent must exist). `local` lets tests clone from a folder. */
+export function clone(url: string, dest: string, { local = false } = {}) {
+  if (!local && !cloneUrlOk(url)) throw fail('Use an https://, ssh:// or git@host:path address.');
+  return git(path.dirname(dest), ['-c', 'protocol.ext.allow=never', 'clone', '--', url, dest], { timeout: 600_000 });
+}
+
 export const head = async (dir: string) => (await git(dir, ['rev-parse', 'HEAD'], { allowFail: true })).trim() || null;
 export const changedBetween = async (dir: string, from: string, to: string) => (await git(dir, ['diff', '--name-only', from, to], { allowFail: true })).split('\n').map((l) => l.trim()).filter(Boolean);
 /** Roll the branch back to a commit. Only with a clean working tree: nothing uncommitted is ever thrown away. */

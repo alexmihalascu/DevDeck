@@ -50,7 +50,7 @@ export const save = () => {
 export const publicConfig = (): PublicConfig => {
   const { deploy, ...rest } = config;
   return { ...rest, mysql: { user: config.mysql?.user || 'root', hasPassword: !!config.mysql?.password },
-    deploy: { hooks: Object.keys(deploy?.secrets || {}), notify: !!deploy?.notifyUrl } };
+    deploy: { hooks: Object.keys(deploy?.secrets || {}), notify: !!deploy?.notifyUrl, build: deploy?.build || {} } };
 };
 
 // ---------- MySQL + phpMyAdmin: XAMPP, or a MySQL/MariaDB on PATH (see platform.ts) ----------

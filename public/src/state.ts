@@ -34,7 +34,7 @@ export interface EnvView { projectId: string; file: string; text: string; reveal
 export interface DbList { databases: DbInfo[] | null; backups: BackupFile[]; error: string | null; schedule?: BackupSchedule }
 
 export const state = {
-  config: { roots: [], manual: [], excluded: [], projects: [], services: [], mysql: { user: 'root', hasPassword: false }, deploy: { hooks: [], notify: false } } as PublicConfig,
+  config: { roots: [], manual: [], excluded: [], projects: [], services: [], mysql: { user: 'root', hasPassword: false }, deploy: { hooks: [], notify: false, build: {} } } as PublicConfig,
   terms: new Map<string, TermView>(),
   selected: store.get<string | null>('selected', null), // project id, null = dashboard
   active: store.get<Record<string, string>>('active', {}), // projectId -> page or termId

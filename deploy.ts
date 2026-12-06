@@ -24,6 +24,8 @@ interface Deps {
   notify: (d: Deployment, name: string) => void;
   /** A deployment row changed: tell the browsers. */
   changed: (projectId: string) => void;
+  /** The npm script to run after the code changed (e.g. "build"), if the project has one set. */
+  buildScript: (projectId: string) => string | undefined;
   /** HMAC secrets per project id (persisted by the caller). */
   secrets: () => Record<string, string>;
   saveSecrets: () => void;
@@ -58,12 +60,15 @@ export function createDeploys(d: Deps) {
     db.prepare(`UPDATE deployments SET log = substr(log || ?, -${LOG_MAX}) WHERE id = ?`).run(`${text}\n`, id);
   };
 
-  const install = (cwd: string, pm: string) => new Promise<string>((resolve, reject) => {
+  /** `<pm> install` or `<pm> run <script>` in an app folder. pm is from the PMS allowlist, script is a name taken from that app's package.json. */
+  const runPm = (cwd: string, pm: string, script?: string) => new Promise<string>((resolve, reject) => {
     if (!PMS.includes(pm)) return resolve('');
-    // npm & co are .cmd shims on Windows (need PowerShell); on macOS/Linux a plain sh does it. pm comes from the PMS allowlist above.
-    const { file, args } = shellSpec(`${pm} install`, 'exec');
+    if (script !== undefined && !/^[\w:.-]+$/.test(script)) return reject(new Error('Bad script name'));
+    const cmd = script === undefined ? `${pm} install` : `${pm} run ${script}`;
+    // npm & co are .cmd shims on Windows (need PowerShell); on macOS/Linux a plain sh does it.
+    const { file, args } = shellSpec(cmd, 'exec');
     execFile(file, args, { cwd, windowsHide: true, timeout: 600_000, maxBuffer: 8 << 20 },
-      (err, out, errOut) => err ? reject(new Error(`${pm} install failed: ${tail(errOut || out || err.message)}`)) : resolve(tail(out)));
+      (err, out, errOut) => err ? reject(new Error(`${cmd} failed: ${tail(errOut || out || err.message)}`)) : resolve(tail(out)));
   });
 
   /** Which apps need `install` after the files between two commits changed. */
@@ -88,7 +93,13 @@ export function createDeploys(d: Deps) {
       if (from && to && from !== to) {
         for (const a of appsToInstall(p, await git.changedBetween(dir, from, to))) {
           append(id, `Dependencies changed in ${a.name}: ${a.pm} install`);
-          append(id, await install(a.path, a.pm));
+          append(id, await runPm(a.path, a.pm));
+        }
+        // The build runs on every app that has the script, once the code changed.
+        const script = d.buildScript(p.id);
+        for (const a of script ? p.apps.filter((x) => x.scripts.includes(script)) : []) {
+          append(id, `Build ${a.name}: ${a.pm} run ${script}`);
+          append(id, await runPm(a.path, a.pm, script));
         }
       } else append(id, 'Already up to date.');
       append(id, await d.restart(p.id));

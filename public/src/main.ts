@@ -139,6 +139,21 @@ const actions: Record<string, Handler> = {
     const h = await api<{ secret: string; urls: string[] }>('POST', '/api/deploy/hook', { projectId: state.selected });
     await ask({ title: 'Deploy on every push', ok: 'Done', text: `GitHub: Settings, Webhooks, Add webhook. Content type application/json, event "Just the push event".\nPayload URL (reachable from the sender, e.g. over a tunnel): ${h.urls[0] || '(no network address found)'}\nSecret: ${h.secret}` });
   },
+  'clone-project': async () => {
+    const r = await ask({ title: 'Clone a project', text: 'Clones the repository into the data/apps folder of Devdeck, installs its dependencies and adds it here.', ok: 'Clone', fields: [{ name: 'url', label: 'Repository address', type: 'text', placeholder: 'https://github.com/user/repo.git' }] });
+    if (!r?.url) return;
+    toast('Cloning...');
+    const { projectId } = await api<{ projectId: string | null }>('POST', '/api/deploy/clone', { url: r.url });
+    await loadConfig();
+    if (projectId) { state.selected = projectId; persist(); render(); }
+  },
+  'deploy-build': async () => {
+    const pid = state.selected!;
+    const r = await ask({ title: 'Build step', text: 'An npm script (for example build) that a deploy runs after the code changed, before restarting. Leave empty for none.', ok: 'Save', fields: [{ name: 'script', label: 'Script name', type: 'text', placeholder: 'build' }] });
+    if (!r) return;
+    state.config = await api('POST', '/api/deploy/build', { projectId: pid, script: r.script });
+    render();
+  },
   'deploy-notify': async () => {
     const r = await ask({ title: 'Deploy notifications', text: 'Devdeck posts a short message to this address when a deploy ends. Slack and Discord webhook URLs work as they are. Leave empty to turn it off.', ok: 'Save', fields: [{ name: 'url', label: 'Webhook URL', type: 'text', placeholder: 'https://hooks.slack.com/...' }] });
     if (!r) return;

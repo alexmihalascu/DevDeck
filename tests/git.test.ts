@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { commit, diff, findExe, parseStatus, remote, status } from '../git.ts';
+import { clone, cloneUrlOk, commit, diff, findExe, parseStatus, remote, repoDirName, status } from '../git.ts';
 
 const binary = findExe('git') || 'git';
 function repository(t: TestContext, initial = true) {
@@ -149,4 +149,22 @@ test('missing Git on PATH fails without falling back to a project executable', (
   execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', '--input-type=module', '-e', script], {
     cwd: dir, windowsHide: true, env: { ...process.env, PATH: '' },
   });
+});
+
+test('clone addresses: only remote git URLs, never options, ext:: commands or local paths', () => {
+  for (const ok of ['https://github.com/u/r.git', 'http://host:3000/u/r', 'ssh://git@host/u/r.git', 'git@github.com:u/r.git', 'git://host/r.git']) assert.equal(cloneUrlOk(ok), true, ok);
+  for (const bad of ['', '--upload-pack=calc', 'ext::sh -c calc', 'file:///etc', '/home/me/repo', 'C:/code/repo', 'https://h/r.git; calc', 'https://h/r.git && calc', 'https://h/r git', '$(calc)']) assert.equal(cloneUrlOk(bad), false, bad);
+  assert.equal(repoDirName('https://github.com/u/my-app.git'), 'my-app');
+  assert.equal(repoDirName('git@github.com:u/my-app.git'), 'my-app');
+  assert.equal(repoDirName('https://h/u/r/'), 'r');
+  assert.equal(repoDirName('https://h/..'), 'repo');
+});
+
+test('clone rejects a bad address and clones a repository into a new folder', async (t) => {
+  const { dir } = repository(t);
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-clone-test-'));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true, maxRetries: 5 }));
+  assert.throws(() => clone('--upload-pack=x', path.join(parent, 'a')), /address/);
+  await clone(dir, path.join(parent, 'copy'), { local: true });
+  assert.ok(fs.existsSync(path.join(parent, 'copy', '.git')));
 });

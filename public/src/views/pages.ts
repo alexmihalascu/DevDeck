@@ -95,6 +95,7 @@ function deploysBlock(p: Project): string {
       <i class="ph ph-rocket-launch"></i><h3>Deployments</h3>
       <span class="muted small">${busy ? 'deploying...' : items.length ? `${items.length} recent` : 'none yet'}</span>
       <div class="actions">
+        <button class="btn sm" data-act="deploy-build" title="npm script a deploy runs after the code changed">Build: ${esc(state.config.deploy.build[p.id] || 'none')}</button>
         <button class="btn sm host-only" data-act="deploy-hook" title="Deploy on every push"><i class="ph ph-webhooks-logo"></i>Webhook</button>
         <button class="btn sm" data-act="deploy-start" ${busy ? 'disabled' : ''} title="git pull, install when dependencies changed, restart"><i class="ph ph-rocket-launch"></i>Deploy</button>
       </div>

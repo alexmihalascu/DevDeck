@@ -72,7 +72,7 @@ export interface Config {
   allowRemoteShell?: boolean;
   resume?: { appId: string; script: string }[];
   /** Push webhook: one HMAC secret per project id (GitHub style), and an optional URL told how every deploy ended. */
-  deploy?: { secrets: Record<string, string>; notifyUrl?: string };
+  deploy?: { secrets: Record<string, string>; notifyUrl?: string; build?: Record<string, string> };
 }
 
 export interface Deployment {
@@ -90,7 +90,7 @@ export interface Deployment {
 /** What the browser gets: no secrets. */
 export interface PublicConfig extends Omit<Config, 'mysql' | 'deploy'> {
   /** Projects with a webhook secret, and whether a notification URL is set. The secrets themselves never leave the host PC. */
-  deploy: { hooks: string[]; notify: boolean };
+  deploy: { hooks: string[]; notify: boolean; build: Record<string, string> };
   mysql: { user: string; hasPassword: boolean };
 }
 
