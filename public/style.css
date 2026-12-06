@@ -278,6 +278,8 @@ dialog::backdrop { background: #0000004d; background: color-mix(in srgb, var(--b
 @keyframes pop { from { opacity: 0; transform: scale(.98) translateY(4px); } }
 @keyframes fade { from { opacity: 0; } }
 dialog form { display: grid; gap: 10px; padding: 20px; }
+dialog form > * { min-width: 0; overflow-wrap: anywhere; }
+dialog form > p.muted { white-space: pre-line; }
 dialog h2 { font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
 dialog label { font-size: 12px; font-weight: 500; color: var(--muted); margin-top: 4px; }
 /* Label sits 6px over its field; groups are 18px apart. */
