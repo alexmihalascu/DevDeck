@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { restrict } from './platform.ts';
+import { open, seal } from './vault.ts';
 import type { SessionRow, UserRow } from './types.ts';
 
 // Accounts + sessions in SQLite, passwords scrypt-hashed, optional TOTP (RFC 6238) second factor.
@@ -92,6 +93,11 @@ export function createAuth({ file }: { file: string }) {
     PRAGMA foreign_keys = ON;
   `);
   restrict(file); // sessions and password hashes: owner only (POSIX)
+  // TOTP seeds are sealed at rest (vault.ts); a seed stored in clear by an older version is sealed on first start.
+  const keyDir = path.dirname(file);
+  for (const r of db.prepare("SELECT id, totp_secret FROM users WHERE totp_secret IS NOT NULL AND totp_secret NOT LIKE 'enc:%'").all() as { id: number; totp_secret: string }[]) {
+    db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run(seal(keyDir, r.totp_secret), r.id);
+  }
   // Only a hash of the token is stored: a copied database file cannot be used to log in.
   const tokenHash = (t: string) => crypto.createHash('sha256').update(t).digest('hex');
   // Failed-attempt counters by key: ip:<addr>, user:<name>, mfa:<userId>, pw:<userId>.
@@ -99,7 +105,7 @@ export function createAuth({ file }: { file: string }) {
   // Last TOTP step accepted per user: a code works once. ponytail: in memory, a restart forgets it (30 s window).
   const lastStep = new Map<number, number>();
   const codeOk = (u: UserRecord, code: unknown) => {
-    const s = u.totp_secret ? totpStep(u.totp_secret, code) : null;
+    const s = u.totp_secret ? totpStep(open(keyDir, u.totp_secret), code) : null;
     if (s === null || s <= (lastStep.get(u.id) ?? -1)) return false;
     lastStep.set(u.id, s);
     return true;
@@ -217,7 +223,7 @@ export function createAuth({ file }: { file: string }) {
       clearTickets(userId);
       lastStep.delete(userId); // new secret, new history
       const secret = base32(crypto.randomBytes(20));
-      db.prepare('UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?').run(secret, userId);
+      db.prepare('UPDATE users SET totp_secret = ?, totp_enabled = 0 WHERE id = ?').run(seal(keyDir, secret), userId);
       return { secret, uri: `otpauth://totp/Devdeck:${encodeURIComponent(u.username)}?secret=${secret}&issuer=Devdeck&digits=6&period=30` };
     },
     confirmMfa(userId: number, code: unknown) {

@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { WebSocket } from 'ws';
 import { scanAll, merge, pathKey } from './scan.ts';
 import { detectStack, restrict } from './platform.ts';
+import { open, seal } from './vault.ts';
 import type { App, Config, Project, PublicConfig, ServerMsg, Service } from './types.ts';
 
 export const ROOT = import.meta.dirname;
@@ -28,10 +29,19 @@ for (const f of [CONFIG_FILE, `${CONFIG_FILE}.bak`]) {
   catch { try { fs.renameSync(f, `${f}.corrupt-${Date.now()}`); } catch {} }
 }
 config.excluded ||= [];
+// Secrets sit sealed in config.json (vault.ts) and open in memory.
+const SECRET_FIELDS = (c: Config, f: (v: string) => string) => {
+  if (c.mysql?.password) c.mysql.password = f(c.mysql.password);
+  if (c.deploy?.notifyUrl) c.deploy.notifyUrl = f(c.deploy.notifyUrl); // Slack/Discord URLs carry a token
+  for (const k of Object.keys(c.deploy?.secrets || {})) c.deploy!.secrets[k] = f(c.deploy!.secrets[k]);
+};
+SECRET_FIELDS(config, (v) => open(DATA, v));
 export const save = () => {
   fs.mkdirSync(DATA, { recursive: true });
   const tmp = `${CONFIG_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(config, null, 2));
+  const onDisk = structuredClone(config);
+  SECRET_FIELDS(onDisk, (v) => seal(DATA, v));
+  fs.writeFileSync(tmp, JSON.stringify(onDisk, null, 2));
   restrict(tmp); // holds the MySQL password and deploy secrets
   try { fs.copyFileSync(CONFIG_FILE, `${CONFIG_FILE}.bak`); } catch {}
   fs.renameSync(tmp, CONFIG_FILE);

@@ -75,6 +75,10 @@ test('config API never exposes MySQL credentials', async () => {
   const text = await result.text();
   assert.ok(!text.includes('fixture-secret'));
   assert.deepEqual(JSON.parse(text).mysql, { user: 'tester', hasPassword: true });
+  // On disk the password is sealed, not readable in config.json.
+  const onDisk = fs.readFileSync(path.join(server.dir, 'config.json'), 'utf8');
+  assert.ok(!onDisk.includes('fixture-secret'));
+  assert.match(JSON.parse(onDisk).mysql.password, /^enc:1:/);
 });
 
 test('malformed and non-object JSON return a client error', async () => {
