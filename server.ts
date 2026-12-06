@@ -11,6 +11,7 @@ import * as git from './git.ts';
 import { createDb } from './db.ts';
 import { createDeploys } from './deploy.ts';
 import { pickFolder, openPath, openInVsCode, desktopShortcut, autostartEnabled, setAutostart, syncAutostart, type LaunchCtx } from './platform.ts';
+import { createAudit, describe } from './audit.ts';
 import { createAuth, isLoopback, isSecure, lanAddresses, type Session } from './auth.ts';
 import { checkProject, fillEnv } from './requirements.ts';
 import {
@@ -227,6 +228,7 @@ setInterval(refreshGit, 8000);
 // ---------- accounts ----------
 fs.mkdirSync(DATA, { recursive: true });
 const auth = createAuth({ file: path.join(DATA, 'devdeck.db') });
+const audit = createAudit({ file: path.join(DATA, 'devdeck.db') });
 // On the host PC you manage every account; from another PC only your own.
 const targetUser = (id: unknown, { local, session }: Ctx) => (local && id ? Number(id) : (session as Session).userId);
 
@@ -496,6 +498,10 @@ const api: Record<string, Route> = {
       ? { users: auth.users(), sessions: auth.allSessions().map((x) => ({ ...x, current: x.id === s.tokenHash })) }
       : { users: auth.users().filter((u) => u.id === s.userId), sessions: auth.sessions(s.userId).map((x) => ({ ...x, current: x.id === s.tokenHash })) };
   },
+  'GET /api/audit': () => ({ items: audit.list() }),
+  'POST /api/tokens': (_, { session }) => ({ items: auth.tokens((session as Session).userId) }),
+  'POST /api/tokens/create': ({ name }, { session }) => ({ token: auth.createToken((session as Session).userId, name) }),
+  'POST /api/tokens/delete': ({ id }, { session }) => { auth.deleteToken((session as Session).userId, Number(id)); return { ok: true }; },
   'POST /api/users/create': ({ username, password }) => { auth.createUser(username, password); return { ok: true }; },
   'POST /api/users/delete': ({ id }) => { auth.deleteUser(Number(id)); return { ok: true }; },
   'POST /api/users/password': ({ id, password, current }, ctx) => {
@@ -536,6 +542,11 @@ const LOCAL_ONLY = new Set(['POST /api/pick-folder', 'POST /api/open', 'POST /ap
   'POST /api/folders', 'POST /api/remote-shell', 'POST /api/deploy/hook', 'POST /api/deploy/notify']);
 // Anything that runs commands (shell terminals, service commands, phpMyAdmin) is refused from another machine unless the host allows it.
 const REMOTE_SHELL = new Set(['POST /api/services', 'POST /api/services/remove', 'POST /api/deploy/clone']);
+// Routes an API token may call (scripts, CI): deploys only, never terminals or files.
+const TOKEN_ROUTES = new Set(['POST /api/deploy/list', 'POST /api/deploy/start', 'POST /api/deploy/rollback']);
+// POST routes that only read: not worth a line in the audit log.
+const READS = new Set(['POST /api/deploy/list', 'POST /api/tokens', 'POST /api/log', 'POST /api/docker/logs', 'POST /api/env/read', 'POST /api/db/list',
+  'POST /api/requirements', 'POST /api/git/status', 'POST /api/git/diff', 'POST /api/git/show', 'POST /api/services/detect-xampp', 'POST /api/pick-folder']);
 const SHELL_OFF = 'Remote shell access is off. Turn on "allowRemoteShell" on the host PC to use this from another device.';
 const shellBlocked = (local: boolean) => !local && !config.allowRemoteShell;
 const PUBLIC = new Set(['/login.html', '/style.css']);
@@ -569,6 +580,7 @@ async function webhook(req: IncomingMessage, res: ServerResponse) {
   const branch = config.projects.find((p) => p.id === id)?.branch;
   // A push to some other branch is not a deploy of this checkout.
   if (typeof body.ref === 'string' && branch && body.ref !== `refs/heads/${branch}`) return send(res, 200, { ok: true, skipped: `push to ${body.ref}` });
+  audit.record('webhook', req.socket.remoteAddress || '', 'POST /hooks/deploy', `projectId=${id}`);
   try { send(res, 202, { id: (await deploys.start(id, 'webhook')).id }); }
   catch (e) { send(res, (e as HttpError).status || 500, { error: (e as Error).message }); }
 }
@@ -579,10 +591,15 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
   if (!hostOk(req.headers.host)) return send(res, 403, 'bad host');
   const url = new URL(req.url || '/', 'http://x');
   const { pathname } = url;
-  if (req.method !== 'GET' && req.method !== 'HEAD' && !sameOrigin(req)) return send(res, 403, 'bad origin');
+  const key = `${req.method} ${pathname}`;
   const ip = req.socket.remoteAddress || '';
   const local = isLoopback(ip);
-  const session = auth.session(req);
+  // A script with an API token has no cookie and no Origin header; it only gets the routes in TOKEN_ROUTES.
+  const bearer = TOKEN_ROUTES.has(key) && String(req.headers.authorization).startsWith('Bearer ');
+  const viaToken = bearer ? auth.tokenSession(req.headers.authorization) : null;
+  if (bearer && !viaToken) return send(res, 401, { error: 'Invalid API token.' });
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !viaToken && !sameOrigin(req)) return send(res, 403, 'bad origin');
+  const session = auth.session(req) ?? viaToken;
   // Before the first account exists only this PC gets in, and only to create that account.
   const setup = local && !auth.hasUsers();
 
@@ -602,9 +619,10 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
     const body = await readBody(req);
     const agent = req.headers['user-agent'];
     const r = pathname === '/api/login' ? auth.login(ip, body.user, body.password, agent) : auth.loginMfa(ip, body.ticket, body.code, agent);
-    if ('error' in r) return send(res, r.status, { error: r.error });
+    if ('error' in r) { audit.record(str(body.user) || '?', ip, `${key} failed`, r.error); return send(res, r.status, { error: r.error }); }
     if ('mfa' in r) return send(res, 200, { mfa: true, ticket: r.ticket });
     res.setHeader('set-cookie', auth.cookie(r.token, undefined, isSecure(req)));
+    if (pathname === '/api/login') audit.record(str(body.user), ip, key);
     return send(res, 200, { ok: true });
   }
   if (!session) {
@@ -627,14 +645,19 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
       urls: lanAddresses().map((a) => `http://${a}:${PORT}`), hostname: os.hostname(), autostart: local ? autostartEnabled(LAUNCH) : null,
     });
   }
-  const key = `${req.method} ${pathname}`;
   if (!local && LOCAL_ONLY.has(key)) return send(res, 403, { error: 'Only available on the host PC.' });
   if (REMOTE_SHELL.has(key) && shellBlocked(local)) return send(res, 403, { error: SHELL_OFF });
   if (req.method === 'GET' && pathname === '/api/icon') return serveIcon(res, url.searchParams.get('id'));
   const route = api[key];
   if (!route) return req.method === 'GET' ? serveStatic(res, pathname) : send(res, 404, 'not found');
   try {
-    const out = await route(req.method === 'GET' ? {} : await readBody(req), { local, session });
+    const body = req.method === 'GET' ? {} : await readBody(req);
+    const who = viaToken ? `${session.user} (token)` : session.user;
+    const logged = req.method !== 'GET' && !READS.has(key);
+    let out;
+    try { out = await route(body, { local, session }); }
+    catch (e) { if (logged) audit.record(who, ip, `${key} failed`, `${describe(body)} ${(e as Error).message}`.trim()); throw e; }
+    if (logged) audit.record(who, ip, key, describe(body));
     disconnectRevokedSessions();
     send(res, 200, out === config ? publicConfig() : out);
   } catch (e) {

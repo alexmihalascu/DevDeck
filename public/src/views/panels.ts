@@ -305,13 +305,14 @@ export function drawEnv() {
 }
 
 // ---------- settings (section nav with search, grouped rows) ----------
-type SettingsSection = 'general' | 'projects' | 'network' | 'accounts' | 'devices';
+type SettingsSection = 'general' | 'projects' | 'network' | 'accounts' | 'devices' | 'activity';
 const SECTIONS: { id: SettingsSection; label: string; icon: string; group: string }[] = [
   { id: 'general', label: 'General', icon: 'ph-sliders-horizontal', group: 'Devdeck' },
   { id: 'projects', label: 'Projects', icon: 'ph-folders', group: 'Devdeck' },
   { id: 'network', label: 'Network', icon: 'ph-wifi-high', group: 'Devdeck' },
   { id: 'accounts', label: 'Accounts', icon: 'ph-users', group: 'Security' },
   { id: 'devices', label: 'Devices', icon: 'ph-devices', group: 'Security' },
+  { id: 'activity', label: 'API and activity', icon: 'ph-list-checks', group: 'Security' },
 ];
 /** Every searchable row. Titles and descriptions live here once; rows read them from here. */
 const ITEMS: { id: string; section: SettingsSection; title: string; desc: string; local?: boolean }[] = [
@@ -330,6 +331,8 @@ const ITEMS: { id: string; section: SettingsSection; title: string; desc: string
   { id: 'new-user', section: 'accounts', title: 'Add an account', desc: 'A user name and a password of at least 8 characters.', local: true },
   { id: 'reset', section: 'accounts', title: 'Locked out', desc: 'Lost your phone or password? Run npm run reset -- <user> <new password> in the Devdeck folder on this PC.', local: true },
   { id: 'sessions', section: 'devices', title: 'Signed-in devices', desc: 'Every browser that is signed in. Signing one out ends its session right away.' },
+  { id: 'tokens', section: 'activity', title: 'API tokens', desc: 'A token lets a script or CI start a deploy (curl with an Authorization: Bearer header). It cannot open terminals or read files.' },
+  { id: 'audit', section: 'activity', title: 'Activity log', desc: 'Who changed what and when: deploys, services, accounts, sign-ins and failed attempts. The last 200 entries.' },
 ];
 const item = (id: string) => ITEMS.find((i) => i.id === id)!;
 
@@ -344,7 +347,8 @@ export async function openSettings(section?: SettingsSection) {
 export async function loadSettings() {
   try {
     state.me = await api('GET', '/api/me');
-    Object.assign(state.settings, await api('GET', '/api/users'), { error: '' });
+    const [users, tokens, audit] = await Promise.all([api('GET', '/api/users'), api<{ items: typeof state.settings.tokens }>('POST', '/api/tokens', {}), api<{ items: typeof state.settings.audit }>('GET', '/api/audit')]);
+    Object.assign(state.settings, users, { tokens: tokens.items, audit: audit.items, error: '' });
   } catch (err) { state.settings.error = (err as Error).message; }
   drawSettings();
 }
@@ -432,6 +436,14 @@ function settingsPage(section: SettingsSection): string {
           <input name="password" class="field" type="password" placeholder="Password" autocomplete="new-password" aria-label="Password">
           <button class="btn btn-primary" data-act="user-create"><i class="ph ph-user-plus"></i>Add</button></form>` })
         + row('reset', '', { desc: 'Lost your phone or password? On this PC run <code>npm run reset -- &lt;user&gt; &lt;new password&gt;</code> in the Devdeck folder.' })) : '');
+  }
+  if (section === 'activity') {
+    const tokens = s.tokens.map((t) => row(`token-${t.id}`,
+      `<button class="btn sm" data-act="token-delete" data-tid="${t.id}" data-name="${esc(t.name)}"><i class="ph ph-trash"></i>Delete</button>`,
+      { title: `<i class="ph ph-key muted"></i>${esc(t.name)}`, desc: `Created ${ago(t.created_at)}, ${t.last_used ? `used ${ago(t.last_used)}` : 'never used'}` })).join('');
+    const lines = s.audit.map((a) => `<div class="url-row"><code>${esc(new Date(a.at).toLocaleString())} ${esc(a.user)} ${esc(a.action.replace(/^(POST|GET|PUT) \/(api\/)?/, ''))}${a.detail ? ` ${esc(a.detail)}` : ''}</code></div>`).join('');
+    return group('API tokens', tokens || row('tokens', '', { desc: 'No tokens yet.' }), '<button class="btn sm" data-act="token-create"><i class="ph ph-plus"></i>New token</button>')
+      + group('Activity log', row('audit', '', { body: lines ? `<div class="url-rows">${lines}</div>` : '<p class="muted small">Nothing yet.</p>' }));
   }
   const others = s.sessions.filter((x) => !x.current).length;
   return group('Signed-in devices', s.sessions.map((x) => row(`session-${x.id}`,

@@ -160,6 +160,18 @@ const actions: Record<string, Handler> = {
     state.config = await api('POST', '/api/deploy/notify', { url: r.url });
     drawSettings();
   },
+  'token-create': async () => {
+    const r = await ask({ title: 'New API token', text: 'Name it after what will use it, for example github-actions.', ok: 'Create', fields: [{ name: 'name', label: 'Name', type: 'text', placeholder: 'github-actions' }] });
+    if (!r?.name) return;
+    const { token } = await api<{ token: string }>('POST', '/api/tokens/create', { name: r.name });
+    await loadSettings();
+    await ask({ title: 'Copy the token now', ok: 'Done', text: `It is shown only once.\n${token}\n\nStart a deploy from a script:\ncurl -X POST -H "Authorization: Bearer ${token}" -H "Content-Type: application/json" -d '{"projectId":"<project id>"}' ${location.origin}/api/deploy/start` });
+  },
+  'token-delete': async (b) => {
+    if (!await ask({ title: 'Delete this token?', text: `Scripts using "${b.dataset.name}" stop working right away.`, ok: 'Delete', danger: true })) return;
+    await api('POST', '/api/tokens/delete', { id: Number(b.dataset.tid) });
+    await loadSettings();
+  },
   'req-skip': async (b, { pid }) => {
     const skip = b.dataset.skip === '1';
     await api('POST', '/api/requirements/skip', { projectId: pid, reqId: b.dataset.req, skip });

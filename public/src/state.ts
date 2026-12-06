@@ -60,7 +60,7 @@ export const state = {
   gitView: null as GitView | null,
   notify: store.get('notify', false),
   me: { local: true } as Me,
-  settings: { users: [] as UserRow[], sessions: [] as SessionRow[], mfa: null as null | { uid: string; name: string; secret: string; qr: string }, error: '' },
+  settings: { users: [] as UserRow[], sessions: [] as SessionRow[], tokens: [] as { id: number; name: string; created_at: number; last_used: number | null }[], audit: [] as { id: number; at: number; user: string; ip: string; action: string; detail: string }[], mfa: null as null | { uid: string; name: string; secret: string; qr: string }, error: '' },
 };
 
 export function persist() {

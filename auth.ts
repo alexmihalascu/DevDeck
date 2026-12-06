@@ -90,6 +90,10 @@ export function createAuth({ file }: { file: string }) {
       token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, ip TEXT, agent TEXT
     );
+    CREATE TABLE IF NOT EXISTS tokens (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL, hash TEXT UNIQUE NOT NULL, created_at INTEGER NOT NULL, last_used INTEGER
+    );
     PRAGMA foreign_keys = ON;
   `);
   restrict(file); // sessions and password hashes: owner only (POSIX)
@@ -182,6 +186,24 @@ export function createAuth({ file }: { file: string }) {
       tickets.delete(String(ticket));
       fails.delete(nameKey(u.username));
       return newSession(u, ip, agent);
+    },
+    // API tokens: for scripts and CI. Shown once, only the hash is stored. The server accepts them on a short list of routes, never for terminals.
+    createToken(userId: number, name: unknown) {
+      const label = String(name || '').trim().slice(0, 60);
+      if (!label) throw fail('Give the token a name.');
+      const token = `ddt_${crypto.randomBytes(24).toString('hex')}`;
+      db.prepare('INSERT INTO tokens (user_id, name, hash, created_at) VALUES (?, ?, ?, ?)').run(userId, label, tokenHash(token), Date.now());
+      return token;
+    },
+    tokens: (userId: number) => db.prepare('SELECT id, name, created_at, last_used FROM tokens WHERE user_id = ? ORDER BY id DESC').all(userId) as unknown as { id: number; name: string; created_at: number; last_used: number | null }[],
+    deleteToken: (userId: number, id: number) => { db.prepare('DELETE FROM tokens WHERE id = ? AND user_id = ?').run(id, userId); },
+    /** The user behind an `Authorization: Bearer ddt_...` header, or null. */
+    tokenSession(header: unknown): Session | null {
+      const m = /^Bearer (ddt_[0-9a-f]{48})$/.exec(typeof header === 'string' ? header : '');
+      const row = m && db.prepare('SELECT t.id, t.user_id, u.username FROM tokens t JOIN users u ON u.id = t.user_id WHERE t.hash = ?').get(tokenHash(m[1])) as { id: number; user_id: number; username: string } | undefined;
+      if (!row) return null;
+      db.prepare('UPDATE tokens SET last_used = ? WHERE id = ?').run(Date.now(), row.id);
+      return { userId: row.user_id, user: row.username, tokenHash: `token:${row.id}` };
     },
     logout(hash: string) { db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hash); },
     cookie: (token: string, maxAge = SESSION_DAYS * 86400, secure = false) => `dd_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure ? '; Secure' : ''}`,

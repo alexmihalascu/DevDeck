@@ -216,3 +216,29 @@ test('deploy webhook needs a valid signature, no session; secrets never reach th
   assert.deepEqual(Object.keys(cfg.deploy).sort(), ['build', 'hooks', 'notify']);
   assert.equal(JSON.stringify(cfg).includes('secret'), false);
 });
+
+test('API tokens reach deploy routes only; every change lands in the audit log without secrets', async () => {
+  assert.equal((await request('/api/tokens/create', 'POST', { name: '' })).status, 400);
+  const { token } = await (await request('/api/tokens/create', 'POST', { name: 'ci' })).json();
+  assert.match(token, /^ddt_[0-9a-f]{48}$/);
+  // A script sends no cookie and no Origin.
+  const script = (route: string, method: string, auth = `Bearer ${token}`) =>
+    fetch(`${server.url}${route}`, { method, headers: { authorization: auth, 'content-type': 'application/json' }, ...(method === 'POST' ? { body: '{"projectId":"x"}' } : {}), signal: AbortSignal.timeout(5000) });
+  assert.equal((await script('/api/deploy/list', 'POST')).status, 200);
+  assert.equal((await script('/api/deploy/list', 'POST', 'Bearer ddt_' + '0'.repeat(48))).status, 401);
+  assert.equal((await script('/api/deploy/start', 'POST')).status, 400); // unknown project: reaches the route, not blocked
+  assert.equal((await script('/api/config', 'GET')).status, 401);        // not on the token list
+  assert.equal((await script('/api/services', 'POST')).status, 403);      // no cookie, no Origin: the browser rules apply
+  const listed = await (await request('/api/tokens', 'POST', {})).json();
+  assert.deepEqual(listed.items.map((t: { name: string }) => t.name), ['ci']);
+  assert.ok(!JSON.stringify(listed).includes(token));
+  await request('/api/tokens/delete', 'POST', { id: listed.items[0].id });
+  assert.equal((await script('/api/deploy/list', 'POST')).status, 401);
+
+  assert.equal((await request('/api/login', 'POST', { user: 'reviewer', password: 'not-the-password' })).status, 401);
+  const log = JSON.stringify((await (await request('/api/audit')).json()).items);
+  assert.ok(log.includes('/api/tokens/create'));
+  assert.ok(log.includes('/api/deploy/start') && log.includes('reviewer (token)'));
+  assert.ok(log.includes('/api/login failed'));
+  assert.ok(!log.includes('another-password') && !log.includes('fixture-secret') && !log.includes('not-the-password'));
+});
