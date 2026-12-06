@@ -65,7 +65,9 @@ Everything Devdeck stores (config, accounts, backups) lives in `data/`, which is
 
 ## HTTPS on your own network
 
-For a PC with a fixed IP, make a certificate for that address with [mkcert](https://github.com/FiloSottile/mkcert):
+**Nothing to install:** stop Devdeck, run `npm run cert -- 192.168.0.10` (your own address; without arguments it uses every address of this PC), start Devdeck again and open `https://192.168.0.10:4321`. It makes a self-signed certificate (`data/tls`), sets `tls` in `config.json` and prints its SHA-256 fingerprint. Traffic is encrypted, but every browser warns once because nobody it knows signed the certificate: compare the fingerprint it shows with the printed one, then continue. For no warning at all use mkcert below (a root certificate installed on each device) or a real domain.
+
+With [mkcert](https://github.com/FiloSottile/mkcert), for a PC with a fixed IP:
 
 ```sh
 mkcert -install

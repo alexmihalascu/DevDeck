@@ -6,11 +6,11 @@ import path from 'node:path';
 import net from 'node:net';
 import https from 'node:https';
 import http from 'node:http';
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { makeCert } from '../cert.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const root = path.resolve(import.meta.dirname, '..');
-const openssl = (() => { try { execFileSync('openssl', ['version'], { stdio: 'ignore' }); return true; } catch { return false; } })();
 
 function call(mod: typeof https | typeof http, port: number, route: string, opts: https.RequestOptions = {}, body?: string) {
   return new Promise<{ status: number; headers: http.IncomingHttpHeaders; text: string }>((resolve, reject) => {
@@ -23,15 +23,16 @@ function call(mod: typeof https | typeof http, port: number, route: string, opts
   });
 }
 
-test('with "tls" in config.json the server speaks HTTPS: trusted cert, Secure cookie, https Origin', { skip: !openssl }, async () => {
+test('with "tls" in config.json the server speaks HTTPS: trusted cert, Secure cookie, https Origin', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-tls-'));
   const reserved = net.createServer();
   await new Promise<void>((r) => reserved.listen(0, '127.0.0.1', r));
   const port = (reserved.address() as net.AddressInfo).port;
   await new Promise<void>((r) => reserved.close(() => r()));
   const cert = path.join(dir, 'cert.pem'), key = path.join(dir, 'key.pem');
-  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '2', '-subj', '/CN=devdeck-test',
-    '-addext', 'subjectAltName=IP:127.0.0.1'], { stdio: 'ignore' });
+  const made = makeCert(['127.0.0.1']);
+  fs.writeFileSync(cert, made.cert);
+  fs.writeFileSync(key, made.key);
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ tls: { cert, key } }));
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.ts'], {
     cwd: root, windowsHide: true, stdio: 'ignore',
@@ -64,7 +65,7 @@ test('with "tls" in config.json the server speaks HTTPS: trusted cert, Secure co
   }
 });
 
-test('a certificate path that cannot be read stops the server instead of falling back to HTTP', { skip: !openssl }, async () => {
+test('a certificate path that cannot be read stops the server instead of falling back to HTTP', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-tls-'));
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ tls: { cert: path.join(dir, 'missing.pem'), key: path.join(dir, 'missing.key') } }));
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.ts'], {
