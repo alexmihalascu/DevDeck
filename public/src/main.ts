@@ -6,7 +6,7 @@ import { state, persist, emptyState, SERVICES, PROJECT_FILTERS, toggleFavorite, 
 import { render, drawStats } from './render.ts';
 import { addTerm, removeTerm, focusTerm, queueFit, runScript, openShell } from './terminals.ts';
 import { chartHover, pushStats } from './charts.ts';
-import { loadDb, loadRequirements } from './views/pages.ts';
+import { loadDb, loadDeploys, loadRequirements } from './views/pages.ts';
 import {
   applyTheme, nextTheme, crashed, toggleNotify, renderNotify, openImport, openServiceDialog, openLog, loadLog, stopLogFollow,
   loadGit, gitSelect, gitRun, gitCommit, drawGit, loadEnv, saveEnv, drawEnv, openSettings, loadSettings, drawSettings,
@@ -25,6 +25,7 @@ function onMessage(msg: ServerMsg) {
       pushStats(msg.at);
       return drawStats();
     case 'config': loadConfig(); return;
+    case 'deploy': loadDeploys(msg.projectId, true); return;
     case 'init': {
       // On a reconnect keep the xterm instances and just replay the server's buffer into them.
       const ids = new Set(msg.terms.map((t) => t.id));
@@ -121,6 +122,29 @@ const actions: Record<string, Handler> = {
   'close-dialog': () => $<HTMLDialogElement>('#import-dialog').close(),
   // requirements
   'req-refresh': () => loadRequirements(state.selected!, true),
+  'deploy-refresh': () => loadDeploys(state.selected!, true),
+  'deploy-start': async () => {
+    const pid = state.selected!;
+    if (!await ask({ title: 'Deploy now?', text: 'Pulls the latest code, installs dependencies if they changed, then restarts what was running. The database is backed up first.', ok: 'Deploy' })) return;
+    await api('POST', '/api/deploy/start', { projectId: pid });
+    await loadDeploys(pid, true);
+  },
+  'deploy-rollback': async (b) => {
+    const pid = state.selected!;
+    if (!await ask({ title: 'Roll back?', text: `Moves the branch back to the commit before this deploy, then restarts. Uncommitted changes block it, so nothing is lost. ${b.title}.`, ok: 'Roll back', danger: true })) return;
+    await api('POST', '/api/deploy/rollback', { id: Number(b.dataset.did) });
+    await loadDeploys(pid, true);
+  },
+  'deploy-hook': async () => {
+    const h = await api<{ secret: string; urls: string[] }>('POST', '/api/deploy/hook', { projectId: state.selected });
+    await ask({ title: 'Deploy on every push', ok: 'Done', text: `GitHub: Settings, Webhooks, Add webhook. Content type application/json, event "Just the push event".\nPayload URL (reachable from the sender, e.g. over a tunnel): ${h.urls[0] || '(no network address found)'}\nSecret: ${h.secret}` });
+  },
+  'deploy-notify': async () => {
+    const r = await ask({ title: 'Deploy notifications', text: 'Devdeck posts a short message to this address when a deploy ends. Slack and Discord webhook URLs work as they are. Leave empty to turn it off.', ok: 'Save', fields: [{ name: 'url', label: 'Webhook URL', type: 'text', placeholder: 'https://hooks.slack.com/...' }] });
+    if (!r) return;
+    state.config = await api('POST', '/api/deploy/notify', { url: r.url });
+    drawSettings();
+  },
   'req-skip': async (b, { pid }) => {
     const skip = b.dataset.skip === '1';
     await api('POST', '/api/requirements/skip', { projectId: pid, reqId: b.dataset.req, skip });

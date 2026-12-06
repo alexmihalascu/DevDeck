@@ -255,6 +255,19 @@ export async function startAll(projectId: string) {
   }
 }
 
+/** After a deploy: restart the project's running scripts on the new code; if none were running, start its auto-start scripts. */
+export async function restartProject(projectId: string): Promise<string> {
+  const running = [...terms.values()].filter((r) => r.projectId === projectId && r.status === 'running' && !r.install && !r.serviceId && r.script);
+  if (!running.length) {
+    const p = config.projects.find((x) => x.id === projectId);
+    if (!p?.apps.some((a) => a.autostart)) return 'Nothing was running and no script is set to auto-start.';
+    await startAll(projectId);
+    return 'Started the auto-start scripts.';
+  }
+  for (const r of running) await handle({ t: 'restart', id: r.id });
+  return `Restarted ${running.length} running script${running.length > 1 ? 's' : ''}.`;
+}
+
 type Handler<T extends ClientMsg['t']> = (msg: Extract<ClientMsg, { t: T }>) => unknown;
 export const handlers: { [K in ClientMsg['t']]: Handler<K> } = {
   // A script (not a plain shell) first gets the services its project needs.

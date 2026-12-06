@@ -96,6 +96,15 @@ export const remote = (dir: string, action: string) => {
   return git(dir, [...REMOTE[action as keyof typeof REMOTE]], { timeout: 120_000 }).then((out) => out || `${action}: done`);
 };
 
+export const head = async (dir: string) => (await git(dir, ['rev-parse', 'HEAD'], { allowFail: true })).trim() || null;
+export const changedBetween = async (dir: string, from: string, to: string) => (await git(dir, ['diff', '--name-only', from, to], { allowFail: true })).split('\n').map((l) => l.trim()).filter(Boolean);
+/** Roll the branch back to a commit. Only with a clean working tree: nothing uncommitted is ever thrown away. */
+export async function resetTo(dir: string, hash: string) {
+  if (!/^[0-9a-f]{7,40}$/i.test(hash)) throw fail('Bad commit hash');
+  if ((await status(dir)).files.length) throw fail('The working tree has uncommitted changes. Commit or stash them first.');
+  return git(dir, ['reset', '--hard', hash]);
+}
+
 if (process.argv[1]?.endsWith('git.ts') && process.argv.includes('--test')) {
   const s = parseStatus('## main...origin/main [ahead 2, behind 1]\0 M src/a b.ts\0R  new.ts\0old.ts\0?? notes.md\0');
   assert.equal(s.branch, 'main');

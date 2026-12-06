@@ -1,5 +1,5 @@
 // The three full pages: dashboard, project overview, services (with databases and Docker).
-import type { Project, Requirement } from '../../../types.ts';
+import type { Deployment, Project, Requirement } from '../../../types.ts';
 import { esc, fmtDur, fmtSize } from '../util.ts';
 import { api } from '../net.ts';
 import {
@@ -70,6 +70,45 @@ export async function loadRequirements(projectId: string, force = false) {
     state.requirements[projectId] = { items: await api<Requirement[]>('POST', '/api/requirements', { projectId }), at: Date.now() };
   } catch (err) { state.requirements[projectId] = { items: r?.items || [], at: Date.now(), error: (err as Error).message }; }
   if (state.selected === projectId) render();
+}
+
+export async function loadDeploys(projectId: string, force = false) {
+  const r = state.deploys[projectId];
+  if (!force && (r?.loading || (r && Date.now() - r.at < 15000))) return;
+  state.deploys[projectId] = { items: r?.items || [], at: r?.at || 0, loading: true };
+  try {
+    state.deploys[projectId] = { items: (await api<{ items: Deployment[] }>('POST', '/api/deploy/list', { projectId })).items, at: Date.now() };
+  } catch (err) { state.deploys[projectId] = { items: r?.items || [], at: Date.now(), error: (err as Error).message }; }
+  if (state.selected === projectId) render();
+}
+
+const DEPLOY_TAG: Record<Deployment['status'], string> = { running: 'warn', ok: 'ok', failed: 'err' };
+function deploysBlock(p: Project): string {
+  if (!p.branch) return ''; // no git, nothing to deploy
+  loadDeploys(p.id);
+  const r = state.deploys[p.id];
+  const items = r?.items || [];
+  const busy = items[0]?.status === 'running';
+  const short = (h: string | null) => (h ? h.slice(0, 7) : '?');
+  return `<section class="app-block deploys" data-pid="${esc(p.id)}">
+    <div class="app-top">
+      <i class="ph ph-rocket-launch"></i><h3>Deployments</h3>
+      <span class="muted small">${busy ? 'deploying...' : items.length ? `${items.length} recent` : 'none yet'}</span>
+      <div class="actions">
+        <button class="btn sm host-only" data-act="deploy-hook" title="Deploy on every push"><i class="ph ph-webhooks-logo"></i>Webhook</button>
+        <button class="btn sm" data-act="deploy-start" ${busy ? 'disabled' : ''} title="git pull, install when dependencies changed, restart"><i class="ph ph-rocket-launch"></i>Deploy</button>
+      </div>
+    </div>
+    ${!r || (r.loading && !r.at) ? skeletonRows(2) : ''}
+    ${r?.error && !items.length ? emptyState('ph-plugs', "Couldn't load deployments", esc(r.error), '<button class="btn sm" data-act="deploy-refresh"><i class="ph ph-arrow-clockwise"></i>Retry</button>', true) : ''}
+    ${items.map((d) => `<div class="req-row ${d.status === 'ok' ? 'pass' : d.status === 'failed' ? 'fail' : 'warn'}">
+      <span class="tag ${DEPLOY_TAG[d.status]}">${d.status}</span>
+      <span class="req-label">${esc(d.trigger)} <span class="mono muted">${short(d.from)}${d.to && d.to !== d.from ? ` → ${short(d.to)}` : ''}</span></span>
+      <span class="req-detail">${new Date(d.started).toLocaleString()}${d.ended ? `, ${fmtDur(d.ended - d.started)}` : ''}
+        <details><summary>Log</summary><pre class="mono small">${esc(d.log)}</pre></details></span>
+      <span class="req-actions">${d.from && d.status !== 'running' ? `<button class="btn sm" data-act="deploy-rollback" data-did="${d.id}" title="Back to ${short(d.from)}"><i class="ph ph-arrow-counter-clockwise"></i>Roll back</button>` : ''}</span>
+    </div>`).join('')}
+  </section>`;
 }
 
 // One place for "what starts by itself": Windows login -> Devdeck -> services -> chosen script of each app.
@@ -153,7 +192,7 @@ function conflictNote(m: ReturnType<typeof termsOf>[number] | undefined): string
 
 export function overviewPage(p: Project): string {
   const running = processRows(p.id);
-  return `<div class="page-inner">${infoStrip(p)}${bootBlock(p)}${requirementsBlock(p)}
+  return `<div class="page-inner">${infoStrip(p)}${bootBlock(p)}${requirementsBlock(p)}${deploysBlock(p)}
     ${running.length ? `<section><h2>Usage <span class="muted">${running.length} running</span></h2>
       <div data-usage="${esc(p.id)}">${usageCharts(running.map((r) => r.key))}</div>
       <div data-proc-table="${esc(p.id)}">${processTable(running)}</div></section>` : ''}

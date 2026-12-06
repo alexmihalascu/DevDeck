@@ -10,6 +10,7 @@ import QRCode from 'qrcode';
 import { scanProject, pathKey } from './scan.ts';
 import * as git from './git.ts';
 import { createDb } from './db.ts';
+import { createDeploys } from './deploy.ts';
 import { createAuth, isLoopback, isSecure, lanAddresses, type Session } from './auth.ts';
 import { checkProject, fillEnv } from './requirements.ts';
 import {
@@ -17,10 +18,10 @@ import {
   ROOT, DATA, PORT, HOST, POWERSHELL, CMD, EXPLORER, XAMPP, type HttpError,
 } from './core.ts';
 import {
-  terms, meta, handle, startAll, runningScripts, resumeScripts, neededServices, startService, killAll, checkHealth, listeningPids, openWt,
+  terms, meta, handle, startAll, restartProject, runningScripts, resumeScripts, neededServices, startService, killAll, checkHealth, listeningPids, openWt,
   health, stats, machine, statsHistory, docker, dockerLogs, refreshDocker,
 } from './processes.ts';
-import type { ClientMsg, GitSummary, Project } from './types.ts';
+import type { ClientMsg, Deployment, GitSummary, Project } from './types.ts';
 
 // What was running, kept on disk so a restart can bring it back. Snapshot before killAll marks everything as stopped.
 let resumeStarted = process.env.DEVDECK_AUTOSTART === '0'; // don't wipe the saved list before the boot-time resume had a chance to run
@@ -46,7 +47,7 @@ const send = (res: ServerResponse, code: number, body: unknown) => {
   res.writeHead(code, { 'content-type': typeof body === 'string' ? 'text/plain' : 'application/json' });
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 };
-const readBody = (req: IncomingMessage) => new Promise<Body>((resolve, reject) => {
+const readRaw = (req: IncomingMessage) => new Promise<Buffer>((resolve, reject) => {
   const chunks: Buffer[] = [];
   let bytes = 0, rejected = false;
   req.on('data', (chunk: Buffer) => {
@@ -55,17 +56,18 @@ const readBody = (req: IncomingMessage) => new Promise<Body>((resolve, reject) =
     if (bytes > 1e6) { rejected = true; chunks.length = 0; reject(fail('Request body is too large', 413)); return; }
     chunks.push(chunk);
   });
-  req.on('end', () => {
-    if (rejected) return;
-    try {
-      const body: unknown = bytes ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
-      if (!body || typeof body !== 'object' || Array.isArray(body)) throw fail('Expected a JSON object');
-      resolve(body as Body);
-    } catch { reject(fail('Expected a valid JSON object')); }
-  });
+  req.on('end', () => { if (!rejected) resolve(Buffer.concat(chunks)); });
   req.on('error', reject);
   req.on('aborted', () => reject(fail('Request aborted')));
 });
+const parseObject = (raw: Buffer): Body => {
+  try {
+    const body: unknown = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw 0;
+    return body as Body;
+  } catch { throw fail('Expected a valid JSON object'); }
+};
+const readBody = async (req: IncomingMessage) => parseObject(await readRaw(req));
 const str = (v: unknown) => (typeof v === 'string' ? v : v == null ? '' : String(v));
 const redirect = (res: ServerResponse, to: string) => { res.writeHead(302, { location: to }); res.end(); };
 
@@ -200,6 +202,27 @@ function desktopShortcut() {
 
 // ---------- databases ----------
 const db = createDb({ dir: path.join(DATA, 'backups'), bin: () => XAMPP && path.join(XAMPP, 'mysql', 'bin'), creds: () => config.mysql });
+
+// ---------- deployments ----------
+// Tell the configured URL how a deploy ended. `text` is Slack's field, `content` Discord's.
+function notifyDeploy(dep: Deployment, name: string) {
+  const url = config.deploy?.notifyUrl;
+  if (!url || dep.status === 'running') return;
+  const text = `Devdeck: ${dep.status === 'ok' ? 'deployed' : 'deploy FAILED for'} ${name} (${dep.trigger}${dep.to ? `, ${dep.to.slice(0, 7)}` : ''})`;
+  fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, content: text, ...dep, log: undefined }), signal: AbortSignal.timeout(5000) })
+    .catch((e) => console.error('deploy notification:', (e as Error).message));
+}
+const deploys = createDeploys({
+  file: path.join(DATA, 'devdeck.db'),
+  project: (id) => config.projects.find((p) => p.id === id),
+  backup: async (name) => config.backup?.beforePull === false ? 'off in settings' : (await db.backup(name, '-pre-pull')).file,
+  restart: restartProject,
+  notify: notifyDeploy,
+  changed: (projectId) => broadcast({ t: 'deploy', projectId }),
+  secrets: () => (config.deploy ||= { secrets: {} }).secrets,
+  saveSecrets: save,
+});
+
 async function backupTick() {
   const b = config.backup;
   if (!b?.enabled || Date.now() - (b.lastRun || 0) < b.everyHours * 3600_000) return;
@@ -462,6 +485,25 @@ const api: Record<string, Route> = {
     return { output: out };
   },
 
+  // deployments
+  'POST /api/deploy/list': ({ projectId }) => ({ items: deploys.list(str(projectId)) }),
+  'POST /api/deploy/start': ({ projectId }) => deploys.start(str(projectId), 'manual'),
+  'POST /api/deploy/rollback': ({ id }) => deploys.rollback(Number(id)),
+  // The webhook address and its secret: host PC only, the secret lets whoever holds it trigger deploys.
+  'POST /api/deploy/hook': ({ projectId, rotate }) => {
+    const id = str(projectId);
+    if (!config.projects.some((p) => p.id === id)) throw fail('Unknown project', 404);
+    const hook = `/hooks/deploy/${encodeURIComponent(id)}`;
+    return { secret: deploys.secret(id, !!rotate), urls: lanAddresses().map((a) => `http://${a}:${PORT}${hook}`) };
+  },
+  'POST /api/deploy/notify': ({ url }) => {
+    const u = str(url).trim();
+    if (u && !/^https?:\/\/\S+$/i.test(u)) throw fail('Use an http(s) address.');
+    (config.deploy ||= { secrets: {} }).notifyUrl = u || undefined;
+    save();
+    return publicConfig();
+  },
+
   // accounts: the host PC manages everyone, a remote user only themself
   'GET /api/users': (_, { local, session }) => {
     const s = session as Session;
@@ -506,7 +548,7 @@ const api: Record<string, Route> = {
 // Things that act on the host PC's desktop (or manage other people's accounts) are refused from another machine.
 const LOCAL_ONLY = new Set(['POST /api/pick-folder', 'POST /api/open', 'POST /api/open-wt', 'POST /api/db/open-folder',
   'POST /api/autostart', 'POST /api/resume', 'POST /api/shortcut', 'POST /api/users/create', 'POST /api/users/delete',
-  'POST /api/folders', 'POST /api/remote-shell']);
+  'POST /api/folders', 'POST /api/remote-shell', 'POST /api/deploy/hook', 'POST /api/deploy/notify']);
 // Anything that runs commands (shell terminals, service commands, phpMyAdmin) is refused from another machine unless the host allows it.
 const REMOTE_SHELL = new Set(['POST /api/services', 'POST /api/services/remove']);
 const SHELL_OFF = 'Remote shell access is off. Turn on "allowRemoteShell" on the host PC to use this from another device.';
@@ -531,7 +573,23 @@ function proxyPma(req: IncomingMessage, res: ServerResponse) {
   req.pipe(up);
 }
 
+// Push webhook (GitHub style). No session: the HMAC of the body, made with the project's secret, is the credential.
+// It answers 401 for an unknown project and for a bad signature alike, so project ids cannot be probed.
+async function webhook(req: IncomingMessage, res: ServerResponse) {
+  const id = decodeURIComponent((req.url || '').slice('/hooks/deploy/'.length).split('?')[0]);
+  const raw = await readRaw(req);
+  if (!deploys.verify(id, raw, req.headers['x-hub-signature-256'])) return send(res, 401, { error: 'Bad signature' });
+  if (req.headers['x-github-event'] === 'ping') return send(res, 200, { ok: true, pong: true });
+  const body = parseObject(raw);
+  const branch = config.projects.find((p) => p.id === id)?.branch;
+  // A push to some other branch is not a deploy of this checkout.
+  if (typeof body.ref === 'string' && branch && body.ref !== `refs/heads/${branch}`) return send(res, 200, { ok: true, skipped: `push to ${body.ref}` });
+  try { send(res, 202, { id: (await deploys.start(id, 'webhook')).id }); }
+  catch (e) { send(res, (e as HttpError).status || 500, { error: (e as Error).message }); }
+}
+
 async function onRequest(req: IncomingMessage, res: ServerResponse) {
+  if (req.method === 'POST' && req.url?.startsWith('/hooks/deploy/')) return webhook(req, res);
   // Host check blocks DNS rebinding; same-origin check blocks other sites from triggering commands.
   if (!hostOk(req.headers.host)) return send(res, 403, 'bad host');
   const url = new URL(req.url || '/', 'http://x');

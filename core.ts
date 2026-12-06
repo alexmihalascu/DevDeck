@@ -47,7 +47,11 @@ export const save = () => {
   fs.renameSync(tmp, CONFIG_FILE);
 };
 // Secrets (MySQL password) never leave the server.
-export const publicConfig = (): PublicConfig => ({ ...config, mysql: { user: config.mysql?.user || 'root', hasPassword: !!config.mysql?.password } });
+export const publicConfig = (): PublicConfig => {
+  const { deploy, ...rest } = config;
+  return { ...rest, mysql: { user: config.mysql?.user || 'root', hasPassword: !!config.mysql?.password },
+    deploy: { hooks: Object.keys(deploy?.secrets || {}), notify: !!deploy?.notifyUrl } };
+};
 
 // ---------- XAMPP: used for MySQL + phpMyAdmin ----------
 const XAMPP_DIRS = ['C:\\xampp', 'D:\\xampp', 'C:\\Program Files\\xampp'];

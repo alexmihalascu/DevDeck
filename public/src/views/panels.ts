@@ -320,6 +320,7 @@ const ITEMS: { id: string; section: SettingsSection; title: string; desc: string
   { id: 'autostart', section: 'general', title: 'Start Devdeck with Windows', desc: 'Runs in the background after you sign in to Windows, no window. Projects and services set to auto-start come up with it.', local: true },
   { id: 'resume', section: 'general', title: 'Restore what was running', desc: "After a restart, Devdeck brings back the scripts that were running and that you hadn't stopped, with the services they need. To start Devdeck before sign-in, run npm run boot-task once.", local: true },
   { id: 'remote-shell', section: 'general', title: 'Shells from other devices', desc: 'Lets devices signed in from other PCs open terminals, type into them, edit services and use phpMyAdmin. Off keeps this PC safe if an account is stolen.', local: true },
+  { id: 'deploy-notify', section: 'general', title: 'Deploy notifications', desc: 'Posts a message to a Slack or Discord webhook URL when a deploy finishes or fails.', local: true },
   { id: 'projects', section: 'projects', title: 'Projects', desc: 'Remove a project from Devdeck (nothing is deleted from disk) or restore a removed one.' },
   { id: 'shortcut', section: 'general', title: 'Desktop shortcut', desc: "Starts Devdeck if it isn't running and opens it in the browser.", local: true },
   { id: 'urls', section: 'network', title: 'Addresses on your network', desc: 'Open one of these on another PC or phone and sign in.' },
@@ -386,6 +387,7 @@ function settingsPage(section: SettingsSection): string {
       + group('Notifications', row('notify', switchCtl(state.notify, 'notify', 'Crash notifications')))
       + (me.local ? group('This PC', row('autostart', switchCtl(!!me.autostart, 'autostart-toggle', 'Start Devdeck with Windows'))
         + row('resume', switchCtl(!!state.config.resumeRunning, 'resume-toggle', 'Restore what was running'))
+        + row('deploy-notify', `<button class="btn sm" data-act="deploy-notify"><i class="ph ph-bell"></i>${state.config.deploy.notify ? 'Change' : 'Set up'}</button>`)
         + row('remote-shell', switchCtl(!!state.config.allowRemoteShell, 'remote-shell-toggle', 'Shells from other devices'))
         + row('shortcut', '<button class="btn sm" data-act="shortcut"><i class="ph ph-desktop"></i>Create</button>')) : '');
   }

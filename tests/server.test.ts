@@ -197,3 +197,18 @@ test('changing your own password needs the current one; allowRemoteShell is off 
   assert.equal((await (await request('/api/remote-shell', 'POST', { enabled: true })).json()).allowRemoteShell, true);
   assert.equal((await request('/api/users/password', 'POST', { password: 'another-password', current: password })).status, 200);
 });
+
+test('deploy webhook needs a valid signature, no session; secrets never reach the browser config', async () => {
+  const hook = (id: string, headers: Record<string, string> = {}) => fetch(`${server.url}/hooks/deploy/${encodeURIComponent(id)}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: '{}', signal: AbortSignal.timeout(5000),
+  });
+  assert.equal((await hook('nope')).status, 401);
+  assert.equal((await hook('nope', { 'x-hub-signature-256': 'sha256=00' })).status, 401);
+  // The previous test changed the password.
+  const signedIn = await request('/api/login', 'POST', { user: 'reviewer', password: 'another-password' });
+  assert.equal(signedIn.status, 200);
+  cookie = signedIn.headers.get('set-cookie')!.split(';')[0];
+  const cfg = await (await request('/api/config')).json();
+  assert.deepEqual(Object.keys(cfg.deploy).sort(), ['hooks', 'notify']);
+  assert.equal(JSON.stringify(cfg).includes('secret'), false);
+});

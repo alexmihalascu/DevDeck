@@ -71,10 +71,26 @@ export interface Config {
   /** Let sessions from other PCs open shells, type into them, edit services and use phpMyAdmin. Off unless the host PC turns it on. */
   allowRemoteShell?: boolean;
   resume?: { appId: string; script: string }[];
+  /** Push webhook: one HMAC secret per project id (GitHub style), and an optional URL told how every deploy ended. */
+  deploy?: { secrets: Record<string, string>; notifyUrl?: string };
+}
+
+export interface Deployment {
+  id: number;
+  project: string;
+  trigger: 'manual' | 'webhook' | 'rollback';
+  from: string | null;
+  to: string | null;
+  status: 'running' | 'ok' | 'failed';
+  log: string;
+  started: number;
+  ended: number | null;
 }
 
 /** What the browser gets: no secrets. */
-export interface PublicConfig extends Omit<Config, 'mysql'> {
+export interface PublicConfig extends Omit<Config, 'mysql' | 'deploy'> {
+  /** Projects with a webhook secret, and whether a notification URL is set. The secrets themselves never leave the host PC. */
+  deploy: { hooks: string[]; notify: boolean };
   mysql: { user: string; hasPassword: boolean };
 }
 
@@ -153,7 +169,8 @@ export type ServerMsg =
   | { t: 'git'; git: Record<string, GitSummary> }
   | { t: 'docker'; docker: DockerState }
   | { t: 'stats'; stats: Stats; machine: Machine; at: number }
-  | { t: 'config' };
+  | { t: 'config' }
+  | { t: 'deploy'; projectId: string };
 
 /** Browser -> server over the WebSocket. */
 export type ClientMsg =

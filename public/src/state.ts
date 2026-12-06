@@ -1,7 +1,7 @@
 // The one place the UI keeps what it knows, plus read-only selectors and small HTML pieces built from it.
 import type {
   DbInfo, BackupFile, BackupSchedule, DockerState, GitCommit, GitStatus, GitSummary, Health, History,
-  Machine, Me, Project, PublicConfig, Requirement, Service, SessionRow, Stats, TermMeta, UserRow,
+  Deployment, Machine, Me, Project, PublicConfig, Requirement, Service, SessionRow, Stats, TermMeta, UserRow,
 } from '../../types.ts';
 import { esc, fmtDur, fmtMem, fmtPct, hue, store } from './util.ts';
 
@@ -34,7 +34,7 @@ export interface EnvView { projectId: string; file: string; text: string; reveal
 export interface DbList { databases: DbInfo[] | null; backups: BackupFile[]; error: string | null; schedule?: BackupSchedule }
 
 export const state = {
-  config: { roots: [], manual: [], excluded: [], projects: [], services: [], mysql: { user: 'root', hasPassword: false } } as PublicConfig,
+  config: { roots: [], manual: [], excluded: [], projects: [], services: [], mysql: { user: 'root', hasPassword: false }, deploy: { hooks: [], notify: false } } as PublicConfig,
   terms: new Map<string, TermView>(),
   selected: store.get<string | null>('selected', null), // project id, null = dashboard
   active: store.get<Record<string, string>>('active', {}), // projectId -> page or termId
@@ -55,6 +55,7 @@ export const state = {
   dbLoading: false,
   dbBusy: '',
   requirements: {} as Record<string, { items: Requirement[]; at: number; loading?: boolean; error?: string }>,
+  deploys: {} as Record<string, { items: Deployment[]; at: number; loading?: boolean; error?: string }>,
   envView: null as EnvView | null,
   gitView: null as GitView | null,
   notify: store.get('notify', false),
