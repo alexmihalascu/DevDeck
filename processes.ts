@@ -66,11 +66,14 @@ function startPty(rec: Term) {
     env: { ...process.env, FORCE_COLOR: '1' },
   });
   Object.assign(rec, { pty: p, status: 'running', code: null, port: rec.fixedPort || null, killed: false, startedAt: Date.now(), endedAt: null, conflict: null });
+  // Only inspect output from this run: the old buffer may still contain the previous run's URL/port.
+  let fresh = '';
   p.onData((data) => {
     rec.buf = (rec.buf + data).slice(-BUF_LIMIT);
     broadcast({ t: 'output', id: rec.id, data });
     if (!rec.port || !rec.conflict) {
-      const tail = stripAnsi(rec.buf.slice(-4000));
+      fresh = (fresh + data).slice(-4000);
+      const tail = stripAnsi(fresh);
       const m = !rec.port && tail.match(PORT_RE);
       if (m) { rec.port = Number(m[1]); broadcast({ t: 'term', term: meta(rec) }); }
       const c = !rec.conflict && tail.match(CONFLICT_RE);
@@ -80,8 +83,14 @@ function startPty(rec: Term) {
   p.onExit(({ exitCode }) => {
     if (rec.pty !== p) return; // stale exit from a pty that was already replaced
     clearTimeout(rec.forceKill);
-    Object.assign(rec, { pty: null, status: 'exited', code: exitCode, endedAt: Date.now() });
-    if (rec.restart && !rec.closing) {
+    Object.assign(rec, { pty: null, status: 'exited', code: exitCode, endedAt: Date.now(), port: null });
+    if (rec.closing) {
+      rec.then = undefined;
+      terms.delete(rec.id);
+      broadcast({ t: 'closed', id: rec.id });
+      return;
+    }
+    if (rec.restart) {
       rec.restart = false;
       const line = '\r\n\x1b[2m--- restart ---\x1b[0m\r\n';
       rec.buf += line;
@@ -90,13 +99,14 @@ function startPty(rec: Term) {
       catch (e) { broadcast({ t: 'error', message: (e as Error).message }); }
     }
     if (rec.install) {
-      const { app } = findApp(rec.appId);
-      if (app) { app.install = installState(app.path); save(); broadcast({ t: 'config' }); }
-      const next = rec.then;
-      rec.then = undefined;
-      if (next && app?.install === 'ok') spawnTerm(rec.appId as string, next);
+      try {
+        const { app } = findApp(rec.appId);
+        if (app) { app.install = installState(app.path); save(); broadcast({ t: 'config' }); }
+        const next = rec.then;
+        rec.then = undefined;
+        if (next && app?.install === 'ok') spawnTerm(rec.appId as string, next);
+      } catch (e) { broadcast({ t: 'error', message: (e as Error).message }); }
     }
-    if (rec.closing) { terms.delete(rec.id); broadcast({ t: 'closed', id: rec.id }); return; }
     broadcast({ t: 'term', term: meta(rec) });
   });
   broadcast({ t: 'term', term: meta(rec) });
@@ -211,9 +221,9 @@ export function neededServices(p: Project): { id: string; auto: boolean }[] {
 }
 
 /** Bring up what the project needs before its scripts run. Anything already listening (even started outside Devdeck) is left alone. */
-async function ensureServices(p: Project) {
+async function ensureServices(p: Project, allowStart = true) {
   const deps = neededServices(p).map(({ id }) => config.services.find((s) => s.id === id)).filter((s) => !!s);
-  if (deps.length) {
+  if (deps.length && allowStart) {
     await checkHealth();
     const up = (port: number | null) => { const o = port && health[port]; return !!o && !o.foreign; };
     const pending = deps.filter((s) => !up(s.port));
@@ -266,21 +276,22 @@ export async function restartProject(projectId: string): Promise<string> {
   return `Restarted ${running.length} running script${running.length > 1 ? 's' : ''}.`;
 }
 
-type Handler<T extends ClientMsg['t']> = (msg: Extract<ClientMsg, { t: T }>) => unknown;
+export interface HandleOpts { allowServices?: boolean }
+type Handler<T extends ClientMsg['t']> = (msg: Extract<ClientMsg, { t: T }>, opts?: HandleOpts) => unknown;
 export const handlers: { [K in ClientMsg['t']]: Handler<K> } = {
   // A script (not a plain shell) first gets the services its project needs.
-  spawn: async ({ appId, script }) => {
+  spawn: async ({ appId, script }, opts?: HandleOpts) => {
     const { project } = findApp(appId);
-    if (script && project) await ensureServices(project);
+    if (script && project) await ensureServices(project, opts?.allowServices !== false);
     spawnTerm(appId, script || null);
   },
-  restart: async ({ id }) => {
+  restart: async ({ id }, opts?: HandleOpts) => {
     const r = terms.get(id);
     if (!r) return;
     if (r.serviceId) return restartService(r.serviceId);
     if (r.pty) { r.restart = true; killTree(r); return; }
     const p = r.script && config.projects.find((x) => x.id === r.projectId);
-    if (p) await ensureServices(p);
+    if (p) await ensureServices(p, opts?.allowServices !== false);
     startPty(r);
   },
   input: ({ id, data }) => terms.get(id)?.pty?.write(data),
@@ -290,7 +301,7 @@ export const handlers: { [K in ClientMsg['t']]: Handler<K> } = {
     Object.assign(rec, { cols, rows });
     try { rec.pty?.resize(cols, rows); } catch {}
   },
-  kill: ({ id }) => { const r = terms.get(id); if (r) { r.restart = false; killTree(r); } },
+  kill: ({ id }) => { const r = terms.get(id); if (r) { r.restart = false; r.then = undefined; killTree(r); } },
   close: ({ id }) => {
     const r = terms.get(id);
     if (!r) return;
@@ -298,7 +309,7 @@ export const handlers: { [K in ClientMsg['t']]: Handler<K> } = {
     if (r.pty) { r.closing = true; killTree(r); } else { terms.delete(id); broadcast({ t: 'closed', id }); }
   },
   startAll: ({ projectId }) => startAll(projectId),
-  stopAll: ({ projectId }) => { for (const r of terms.values()) if (r.projectId === projectId) { r.restart = false; killTree(r); } },
+  stopAll: ({ projectId }) => { for (const r of terms.values()) if (r.projectId === projectId) { r.restart = false; r.then = undefined; killTree(r); } },
   startService: ({ serviceId }) => startService(serviceId),
   restartService: ({ serviceId }) => restartService(serviceId),
   stopService: ({ serviceId }) => {
@@ -309,13 +320,19 @@ export const handlers: { [K in ClientMsg['t']]: Handler<K> } = {
     if (svc?.stopCmd) runShell(svc.stopCmd, { cwd: isDir(svc.cwd) ? svc.cwd : ROOT }, () => checkHealth());
   },
   install: ({ appId }) => installApp(appId),
-  // Only a process that currently owns a port Devdeck watches can be killed this way.
-  killPid: ({ pid }) => {
-    if (Object.values(health).some((h) => h && h.pid === pid)) killProcessTree(pid, () => setTimeout(checkHealth, 500));
+  // Only a process that currently owns a watched port can be killed this way; re-check fresh before killing.
+  killPid: async ({ pid }) => {
+    const ports = new Set([...config.services.map((s) => s.port), ...[...terms.values()].flatMap((r) => [r.port, r.conflict])].filter((p): p is number => !!p));
+    const pids = await listeningPids();
+    if (![...ports].some((port) => pids[String(port)] === pid)) return;
+    const fresh = (await processInfo([pid])).get(pid);
+    const cached = procCache.get(pid);
+    if (cached?.startedAt && fresh?.startedAt !== cached.startedAt) return; // pid was reused or cannot be verified
+    killProcessTree(pid, () => setTimeout(checkHealth, 500));
   },
   docker: ({ action, id }) => dockerAction(action, id),
 };
-export async function handle(msg: ClientMsg, onError: (message: string) => void = () => {}) {
+export async function handle(msg: ClientMsg, onError: (message: string) => void = () => {}, opts: HandleOpts = {}) {
   try {
     if (!msg || typeof msg !== 'object' || !Object.hasOwn(handlers, msg.t)) throw new Error('Unknown terminal action');
     const data = msg as unknown as Record<string, unknown>;
@@ -328,26 +345,30 @@ export async function handle(msg: ClientMsg, onError: (message: string) => void 
     if (msg.t === 'resize' && ![msg.cols, msg.rows].every((n) => Number.isInteger(n) && n > 1 && n <= 1000)) throw new Error('Invalid terminal size');
     if (msg.t === 'killPid' && (!Number.isInteger(msg.pid) || msg.pid <= 0)) throw new Error('Invalid process ID');
     if (msg.t === 'docker' && !['start', 'stop', 'restart'].includes(msg.action)) throw new Error('Invalid Docker action');
-    await (handlers[msg.t] as Handler<typeof msg.t>)(msg as never);
+    await (handlers[msg.t] as Handler<typeof msg.t>)(msg as never, opts);
   } catch (e) { onError(e instanceof Error ? e.message : String(e)); }
 }
 
 // ---------- port health: who listens, since when (works for things started outside Devdeck too) ----------
 export let health: Health = {};
 export { listeningPids };
-const procCache = new Map<number, Omit<PortOwner, 'pid'>>();
+const procCache = new Map<number, Omit<PortOwner, 'pid'> & { checkedAt: number }>();
 async function procInfo(pids: number[]) {
-  const missing = pids.filter((p) => !procCache.has(p));
+  const now = Date.now();
+  const missing = pids.filter((p) => !procCache.has(p) || now - (procCache.get(p)?.checkedAt ?? 0) > 60_000);
   if (!missing.length) return;
-  for (const [pid, info] of await processInfo(missing)) procCache.set(pid, info);
-  for (const p of missing) if (!procCache.has(p)) procCache.set(p, { name: null, startedAt: null });
+  const got = await processInfo(missing);
+  for (const p of missing) {
+    const info = got.get(p);
+    procCache.set(p, info ? { ...info, checkedAt: now } : { name: null, startedAt: null, checkedAt: now });
+  }
 }
 // Reads the OS listening table instead of connecting: a TCP probe would spam MySQL's log with aborted connections.
-let healthBusy = false;
-export async function checkHealth() {
-  if (healthBusy) return;
-  healthBusy = true;
-  try { await checkHealthNow(); } finally { healthBusy = false; }
+let healthPending: Promise<void> | null = null;
+export function checkHealth(): Promise<void> {
+  if (healthPending) return healthPending;
+  healthPending = checkHealthNow().finally(() => { healthPending = null; });
+  return healthPending;
 }
 async function checkHealthNow() {
   const ports = new Set([...config.services.map((s) => s.port), ...[...terms.values()].flatMap((r) => [r.port, r.conflict])].filter((p): p is number => !!p));
@@ -357,7 +378,11 @@ async function checkHealthNow() {
   for (const pid of procCache.keys()) if (!live.has(pid)) procCache.delete(pid);
   await procInfo([...new Set([...ports].map((p) => pids[p]).filter(Boolean))]);
   const next: Health = {};
-  for (const p of ports) next[p] = pids[p] ? { pid: pids[p], ...procCache.get(pids[p]) } : false;
+  for (const p of ports) {
+    const pid = pids[p];
+    const info = pid ? procCache.get(pid) : undefined;
+    next[p] = pid ? { pid, name: info?.name ?? null, startedAt: info?.startedAt ?? null } : false;
+  }
   for (const s of config.services) {
     const o = s.port && next[s.port];
     if (o && isForeign(s.cmd, o.name)) o.foreign = true;
@@ -457,19 +482,23 @@ export const statsHistory = (): History => history;
 // PATH of an already running Devdeck may predate the Docker install, so also check the default location.
 export const DOCKER = findExe('docker') || dockerFallback();
 export let docker: DockerState = { available: !!DOCKER, running: false, containers: [] };
+let dockerBusy = false;
 export async function refreshDocker() {
-  if (!DOCKER) return;
-  const out = await new Promise<string | null>((resolve) => execFile(DOCKER, ['ps', '-a', '--no-trunc', '--format', '{{json .}}'],
-    { windowsHide: true, timeout: 8000 }, (e, so) => resolve(e ? null : so)));
-  // null = CLI present but the engine (Docker Desktop) is not running
-  const containers = (out || '').split('\n').filter(Boolean).flatMap((l): DockerContainer[] => {
-    try {
-      const c = JSON.parse(l);
-      return [{ ID: c.ID.slice(0, 12), Names: c.Names, Image: c.Image, State: c.State, Status: c.Status, Ports: c.Ports, Compose: c.Labels?.match(/com\.docker\.compose\.project=([^,]+)/)?.[1] || null }];
-    } catch { return []; }
-  });
-  const next = { available: true, running: out !== null, containers };
-  if (JSON.stringify(next) !== JSON.stringify(docker)) { docker = next; broadcast({ t: 'docker', docker }); }
+  if (!DOCKER || dockerBusy || clients.size === 0) return;
+  dockerBusy = true;
+  try {
+    const out = await new Promise<string | null>((resolve) => execFile(DOCKER, ['ps', '-a', '--no-trunc', '--format', '{{json .}}'],
+      { windowsHide: true, timeout: 8000 }, (e, so) => resolve(e ? null : so)));
+    // null = CLI present but the engine (Docker Desktop) is not running
+    const containers = (out || '').split('\n').filter(Boolean).flatMap((l): DockerContainer[] => {
+      try {
+        const c = JSON.parse(l);
+        return [{ ID: c.ID.slice(0, 12), Names: c.Names, Image: c.Image, State: c.State, Status: c.Status, Ports: c.Ports, Compose: c.Labels?.match(/com\.docker\.compose\.project=([^,]+)/)?.[1] || null }];
+      } catch { return []; }
+    });
+    const next = { available: true, running: out !== null, containers };
+    if (JSON.stringify(next) !== JSON.stringify(docker)) { docker = next; broadcast({ t: 'docker', docker }); }
+  } finally { dockerBusy = false; }
 }
 function dockerAction(action: string, id: string) {
   if (!DOCKER || !['start', 'stop', 'restart'].includes(action) || !docker.containers.some((c) => c.ID === id)) return;

@@ -7,7 +7,7 @@ import type { App, InstallState, PackageManager, Project } from './types.ts';
 const IGNORE = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'out', 'coverage', '.turbo', '.cache']);
 export const PMS: readonly PackageManager[] = ['npm', 'pnpm', 'yarn', 'bun', 'composer'];
 
-interface PackageJson { scripts?: Record<string, string>; dependencies?: Record<string, string>; devDependencies?: Record<string, string>; version?: string }
+interface PackageJson { scripts?: Record<string, string>; dependencies?: Record<string, string>; devDependencies?: Record<string, string>; version?: string; workspaces?: unknown }
 interface ComposerJson { scripts?: Record<string, string | string[]>; require?: Record<string, string>; 'require-dev'?: Record<string, string>; version?: string }
 
 const subdirs = (dir: string): string[] => {
@@ -45,11 +45,25 @@ function phpApp(dir: string): App | null {
   };
 }
 
+// A candidate file must resolve inside its own project/app folder: a symlink to an arbitrary host file is ignored.
+const within = (root: string, file: string) => {
+  try {
+    const r = fs.realpathSync(root);
+    const f = fs.realpathSync(file);
+    return (f === r || f.startsWith(r + path.sep)) && fs.statSync(f).isFile();
+  } catch { return false; }
+};
 // .env files are listed (and editable) per project; DB name links straight into phpMyAdmin.
 const ENV_RE = /^\.env(\.[\w.-]+)?$/;
-const envFiles = (dirs: string[]) => [...new Set(dirs)].flatMap((d) => {
-  try { return fs.readdirSync(d).filter((f) => ENV_RE.test(f)).map((f) => path.join(d, f)); } catch { return []; }
-});
+const envFiles = (dirs: string[]) => {
+  const roots = [...new Set(dirs)];
+  return roots.flatMap((d) => {
+    try {
+      return fs.readdirSync(d).filter((f) => ENV_RE.test(f)).map((f) => path.join(d, f))
+        .filter((f) => roots.some((root) => within(root, f)));
+    } catch { return []; }
+  });
+};
 export function dbName(files: string[]): string | null {
   for (const f of files) {
     let text = '';
@@ -72,8 +86,18 @@ const LABEL: Record<string, string> = { '@sveltejs/kit': 'sveltekit', '@angular/
 
 function gitBranch(dir: string): string | null {
   try {
-    const head = fs.readFileSync(path.join(dir, '.git', 'HEAD'), 'utf8').trim();
-    return head.startsWith('ref: refs/heads/') ? head.slice(16) : head.slice(0, 7);
+    const dotgit = path.join(dir, '.git');
+    const st = fs.statSync(dotgit);
+    // Worktrees/submodules use a .git file pointing at the real git dir.
+    const gitdir = st.isFile()
+      ? (() => {
+        const m = fs.readFileSync(dotgit, 'utf8').match(/^gitdir:\s*(.+)$/m);
+        return m ? path.resolve(dir, m[1].trim()) : null;
+      })()
+      : dotgit;
+    if (!gitdir) return null;
+    const head = fs.readFileSync(path.join(gitdir, 'HEAD'), 'utf8').trim();
+    return head.startsWith('ref: refs/heads/') ? head.slice(16) : null; // detached HEAD is not a branch
   } catch { return null; }
 }
 
@@ -97,7 +121,7 @@ const ICONS = [
 const findIcon = (dirs: string[]): string | null => {
   for (const rel of ICONS) for (const d of dirs) {
     const f = path.join(d, rel);
-    if (fs.existsSync(f)) return f;
+    if (fs.existsSync(f) && dirs.some((root) => within(root, f))) return f;
   }
   return null;
 };
@@ -107,8 +131,19 @@ const findIcon = (dirs: string[]): string | null => {
 export function installState(dir: string, pkg: PackageJson | null = readPkg(dir)): InstallState {
   const deps = Object.keys({ ...pkg?.dependencies, ...pkg?.devDependencies });
   if (!deps.length) return 'ok'; // nothing to install, so no node_modules is fine
-  if (!fs.existsSync(path.join(dir, 'node_modules'))) return 'missing';
-  return deps.every((d) => fs.existsSync(path.join(dir, 'node_modules', d, 'package.json'))) ? 'ok' : 'stale';
+  // Workspace packages may hoist dependencies to a parent node_modules.
+  const roots = [dir];
+  let cur = path.resolve(dir);
+  for (let i = 0; i < 6; i++) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    const parentPkg = readPkg(parent);
+    if (fs.existsSync(path.join(parent, 'pnpm-workspace.yaml')) || (parentPkg && parentPkg.workspaces)) roots.push(parent);
+    cur = parent;
+  }
+  if (roots.some((r) => fs.existsSync(path.join(r, '.pnp.cjs')))) return 'ok'; // Yarn PnP has no node_modules to inspect
+  if (!roots.some((r) => fs.existsSync(path.join(r, 'node_modules')))) return 'missing';
+  return deps.every((d) => roots.some((r) => fs.existsSync(path.join(r, 'node_modules', d, 'package.json')))) ? 'ok' : 'stale';
 }
 
 // Project = folder; apps = every package.json at depth 0..2 (root, backend/, packages/api/ ...)
@@ -139,7 +174,7 @@ export function scanProject(dir: string): Project {
   return {
     id: dir, name: path.basename(dir), path: dir, branch: gitBranch(dir),
     icon: findIcon([dir, ...apps.map((a) => a.path)]), envFiles: envs,
-    db: dbName([...envs.filter((f) => !/example|sample|template/i.test(f)), path.join(dir, 'wp-config.php')]),
+    db: dbName([...envs.filter((f) => !/example|sample|template|dist/i.test(path.basename(f))), path.join(dir, 'wp-config.php')]),
     apps,
   };
 }

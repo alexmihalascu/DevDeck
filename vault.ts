@@ -36,15 +36,20 @@ export function seal(dir: string, plain: string): string {
   return PREFIX + Buffer.concat([iv, c.getAuthTag(), ct]).toString('base64');
 }
 
-/** Plain text passes through (data written before sealing existed). A value that cannot be opened (lost or changed key) becomes ''. */
-export function open(dir: string, value: string): string {
+/** Like open(), but returns null when a sealed value cannot be opened (lost or changed key). Plain text passes through. */
+export function openOrNull(dir: string, value: string): string | null {
   if (!isSealed(value)) return value;
   try {
     const raw = Buffer.from(value.slice(PREFIX.length), 'base64');
     const d = crypto.createDecipheriv('aes-256-gcm', keyFor(dir), raw.subarray(0, 12));
     d.setAuthTag(raw.subarray(12, 28));
     return Buffer.concat([d.update(raw.subarray(28)), d.final()]).toString('utf8');
-  } catch { return ''; }
+  } catch { return null; }
+}
+
+/** Plain text passes through (data written before sealing existed). A value that cannot be opened becomes ''. */
+export function open(dir: string, value: string): string {
+  return openOrNull(dir, value) ?? '';
 }
 
 if (process.argv[1]?.endsWith('vault.ts') && process.argv.includes('--test')) {
@@ -60,5 +65,7 @@ if (process.argv[1]?.endsWith('vault.ts') && process.argv.includes('--test')) {
   assert.equal(open(dir, s), 'p@ss word');
   fs.writeFileSync(path.join(dir, '.key'), crypto.randomBytes(32).toString('hex')); keys.clear();
   assert.equal(open(dir, s), '', 'a different key cannot open it');
+  assert.equal(openOrNull(dir, s), null, 'openOrNull reports failure so callers can fail closed');
+  assert.equal(openOrNull(dir, 'plain'), 'plain');
   console.log('vault.ts: all checks passed');
 }

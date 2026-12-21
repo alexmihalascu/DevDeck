@@ -23,9 +23,9 @@ async function login() {
   assert.equal(result.status, 200);
   cookie = result.headers.get('set-cookie')!.split(';')[0];
 }
-function openSocket(cookieHeader = cookie) {
+function openSocket(cookieHeader = cookie, extraHeaders: Record<string, string> = {}) {
   return new Promise<WebSocket>((resolve, reject) => {
-    const ws = new WebSocket(server.url.replace('http:', 'ws:'), { origin: server.url, headers: { cookie: cookieHeader } });
+    const ws = new WebSocket(server.url.replace('http:', 'ws:'), { origin: server.url, headers: { cookie: cookieHeader, ...extraHeaders } });
     ws.once('error', reject);
     ws.once('message', (raw) => { assert.equal(JSON.parse(String(raw)).t, 'init'); resolve(ws); });
   });
@@ -241,4 +241,29 @@ test('API tokens reach deploy routes only; every change lands in the audit log w
   assert.ok(log.includes('/api/deploy/start') && log.includes('reviewer (token)'));
   assert.ok(log.includes('/api/login failed'));
   assert.ok(!log.includes('another-password') && !log.includes('fixture-secret') && !log.includes('not-the-password'));
+});
+
+test('malformed config input returns 400 and prototype webhook ids cannot crash the server', async () => {
+  assert.equal((await request('/api/config', 'PUT', { projects: [null] })).status, 400);
+  const cfg = await (await request('/api/config')).json();
+  const pid = cfg.projects[0]?.id;
+  if (pid) assert.equal((await request('/api/config', 'PUT', { projects: [{ id: pid, apps: {} }] })).status, 400);
+  const hook = await fetch(`${server.url}/hooks/deploy/__proto__`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-hub-signature-256': 'x' }, body: '{}', signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(hook.status, 401);
+});
+
+test('forwarding headers are treated as remote; remote WebSocket service/shell actions stay blocked', async (t) => {
+  assert.equal((await request('/api/remote-shell', 'POST', { enabled: false })).status, 200);
+  const setup = await (await request('/api/setup-state', 'GET', undefined, { 'x-forwarded-for': '203.0.113.9' })).json();
+  assert.equal(setup.local, false);
+  const ws = await openSocket(cookie, { 'x-forwarded-for': '203.0.113.9' });
+  t.after(() => ws.terminate());
+  const errors: string[] = [];
+  ws.on('message', (raw) => { const m = JSON.parse(String(raw)); if (m.t === 'error') errors.push(m.message); });
+  ws.send(JSON.stringify({ t: 'stopService', serviceId: 'xampp-mysql' }));
+  ws.send(JSON.stringify({ t: 'spawn', appId: 'x' }));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.ok(errors.length >= 2 && errors.every((e) => /Remote shell access is off/.test(e)), JSON.stringify(errors));
 });

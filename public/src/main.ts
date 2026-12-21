@@ -67,7 +67,35 @@ function onMessage(msg: ServerMsg) {
 // ---------- clicks ----------
 type Handler = (btn: HTMLElement, ids: { pid?: string; aid?: string; tid?: string; sid?: string }) => unknown;
 const go = (pid: string, page: string) => { state.active[pid] = page; persist(); render(); };
-const saveConfig = async (patch: Partial<PublicConfig>) => { state.config = await api('PUT', '/api/config', { ...state.config, ...patch }); render(); };
+let configQueue: Partial<PublicConfig>[] = [];
+let configSaving = false;
+const saveConfig = (patch: Partial<PublicConfig>) => {
+  // Apply optimistically and serialize requests so a quick second edit cannot overwrite the first.
+  state.config = { ...state.config, ...patch };
+  render();
+  configQueue.push(patch);
+  return (async () => {
+    if (configSaving) return;
+    configSaving = true;
+    try {
+      while (configQueue.length) {
+        configQueue.splice(0);
+        try {
+          const saved = await api('PUT', '/api/config', state.config);
+          let next: PublicConfig = saved;
+          for (const queued of configQueue) next = { ...next, ...queued };
+          state.config = next;
+          render();
+        } catch (err) {
+          configQueue.length = 0;
+          toast((err as Error).message, true);
+          await loadConfig();
+          return;
+        }
+      }
+    } finally { configSaving = false; }
+  })();
+};
 const form = (sel: string) => $<HTMLFormElement>(sel);
 const field = (f: HTMLFormElement, name: string) => f.elements.namedItem(name) as HTMLInputElement;
 async function dbAction(label: string, url: string, body: unknown, done?: (r: any) => void) {
@@ -475,5 +503,9 @@ async function boot() {
 }
 await boot();
 
-// The mobile menu is modal: while it is open the page behind it can't be tabbed into.
-new MutationObserver(() => { $('.main').inert = document.body.classList.contains('nav-open'); }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+// The mobile menu is modal: while it is open the page behind it can't be tabbed into. Only on narrow screens.
+const narrow = matchMedia('(max-width: 760px)');
+const syncInert = () => { $('.main').inert = narrow.matches && document.body.classList.contains('nav-open'); };
+new MutationObserver(syncInert).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+narrow.addEventListener('change', syncInert);
+syncInert();

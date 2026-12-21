@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { WebSocket } from 'ws';
 import { scanAll, merge, pathKey } from './scan.ts';
-import { detectStack, restrict } from './platform.ts';
+import { detectStack, restrict, restrictDir } from './platform.ts';
 import { open, seal } from './vault.ts';
 import type { App, Config, Project, PublicConfig, ServerMsg, Service } from './types.ts';
 
@@ -38,6 +38,7 @@ const SECRET_FIELDS = (c: Config, f: (v: string) => string) => {
 SECRET_FIELDS(config, (v) => open(DATA, v));
 export const save = () => {
   fs.mkdirSync(DATA, { recursive: true });
+  restrictDir(DATA);
   const tmp = `${CONFIG_FILE}.tmp`;
   const onDisk = structuredClone(config);
   SECRET_FIELDS(onDisk, (v) => seal(DATA, v));
@@ -54,9 +55,16 @@ export const publicConfig = (): PublicConfig => {
 };
 
 // ---------- MySQL + phpMyAdmin: XAMPP, or a MySQL/MariaDB on PATH (see platform.ts) ----------
-const STACK = detectStack();
-export const XAMPP = STACK.root;
-export const MYSQL_BIN = STACK.mysqlBin;
+let STACK = detectStack();
+export let XAMPP = STACK.root;
+export let MYSQL_BIN = STACK.mysqlBin;
+/** Re-detect XAMPP/MySQL (after the user points the UI at a custom XAMPP folder) and update htdocs/db tool paths. */
+export function rediscoverStack(dir?: string) {
+  STACK = detectStack(dir);
+  XAMPP = STACK.root;
+  MYSQL_BIN = STACK.mysqlBin;
+  return STACK;
+}
 
 export const cleanService = (b: Partial<Record<keyof Service, unknown>>): Service => ({
   id: typeof b.id === 'string' && b.id ? b.id : `svc-${Date.now().toString(36)}`,

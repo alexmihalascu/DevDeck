@@ -31,22 +31,22 @@ function renderSidebar() {
   const running = termsOf((m) => m.status === 'running');
   $('#running-count').textContent = running.length ? String(running.length) : '';
   morph($('#running'), running.map((m) => `
-    <button class="row" data-act="focus" data-tid="${m.id}">
+    <div class="row" role="button" tabindex="0" data-key="${esc(m.id)}" data-act="focus" data-tid="${esc(m.id)}">
       <span class="dot running"></span>
       <span class="row-main"><span class="row-title">${esc(m.title)}</span><span class="row-sub">${esc(projectOf(m.projectId)?.name)}, up ${uptime(m)} ${statChip(`t${m.id}`)}</span></span>
       ${portLink(m)}
-    </button>`).join(''));
+    </div>`).join(''));
 
   morph($('#services'), state.config.services.map((svc) => {
     const st = serviceState(svc);
     const m = serviceTerm(svc);
     const owner = portOwner(svc.port);
     const sub = st === 'running' ? `up ${uptime(m)}` : st === 'external' ? `up ${since(owner && owner.startedAt) || '?'}, started outside` : st === 'busy' ? `port ${svc.port} used by ${esc(owner && owner.name || 'another program')}` : st === 'error' ? `crashed, exit ${m?.code}` : 'stopped';
-    return `<button class="row${state.selected === SERVICES ? ' selected-soft' : ''}" data-act="select" data-pid="${SERVICES}">
+    return `<button class="row${state.selected === SERVICES ? ' selected-soft' : ''}" data-key="${esc(svc.id)}" data-act="select" data-pid="${SERVICES}">
       <span class="dot ${st}"></span>
       <span class="row-main"><span class="row-title">${esc(svc.name)}</span><span class="row-sub">${sub}</span></span>
     </button>`;
-  }).join('') || `<button class="row add-row${state.selected === SERVICES ? ' selected-soft' : ''}" data-act="select" data-pid="${SERVICES}"><i class="ph ph-plus"></i><span class="row-main"><span class="row-title">Add a service</span><span class="row-sub">MySQL, Apache, Redis...</span></span></button>`);
+  }).join('') || `<button class="row add-row${state.selected === SERVICES ? ' selected-soft' : ''}" data-key="__add" data-act="select" data-pid="${SERVICES}"><i class="ph ph-plus"></i><span class="row-main"><span class="row-title">Add a service</span><span class="row-sub">MySQL, Apache, Redis...</span></span></button>`);
 
   $('[data-act=toggle-hidden]').classList.toggle('on', state.showHidden);
   morph($('#project-filters'), PROJECT_FILTERS.map((filter) => `<button class="btn sm${state.projectFilter === filter ? ' on' : ''}" data-act="project-filter" data-filter="${filter}" aria-pressed="${state.projectFilter === filter}">${({ all: 'All', running: 'Running', stopped: 'Stopped', error: 'Errors' })[filter]}</button>`).join(''));
@@ -57,7 +57,7 @@ function renderSidebar() {
     const st = statusOf(metas);
     const cls = ['row', state.selected === p.id && 'selected', p.hidden && 'is-hidden'].filter(Boolean).join(' ');
     const favorite = state.favorites.has(p.id);
-    return `<div class="project-row"><button class="${cls}" data-act="select" data-pid="${esc(p.id)}">
+    return `<div class="project-row" data-key="${esc(p.id)}"><button class="${cls}" data-act="select" data-pid="${esc(p.id)}">
       <span class="avatar-wrap">${avatar(p)}${st ? `<span class="dot ${st} badge"></span>` : ''}</span>
       <span class="row-main"><span class="row-title">${esc(p.name)}</span><span class="row-sub git-line">${gitLine(p) || esc(projectSub(p))}</span></span>
       ${n ? `<span class="count">${n}</span>` : ''}
@@ -101,7 +101,9 @@ function renderMain() {
   if (!project) state.selected = null;
   const mine = project ? termsOf((m) => m.projectId === project.id) : [];
   let activeId = project ? state.active[project.id] : null;
-  const isPage = (id: string | null | undefined) => id === 'overview' || ((id === 'git' || id === 'env') && project?.id !== SERVICES);
+  const isPage = (id: string | null | undefined) => id === 'overview'
+    || (id === 'git' && project?.id !== SERVICES)
+    || (id === 'env' && project?.id !== SERVICES && !!project?.envFiles?.length);
   if (!isPage(activeId) && !mine.some((m) => m.id === activeId)) activeId = 'overview';
   const grid = state.view === 'grid';
   const showPage = !project || isPage(activeId);

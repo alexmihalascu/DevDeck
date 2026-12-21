@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createAuth, parseCookies, totp, type LoginResult } from '../auth.ts';
 
 const password = 'test-password-123';
@@ -59,6 +62,26 @@ test('lockout expires into a fresh attempt window', (t) => {
   now += 10 * 60_000 + 1;
   assert.equal((auth.login('127.0.0.1', 'tester', 'incorrect') as { status: number }).status, 401);
   assert.ok('token' in auth.login('127.0.0.1', 'tester', password));
+});
+
+test('MFA fails closed when the vault key is missing', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-mfa-key-'));
+  t.after(() => { assert.equal(path.dirname(root), os.tmpdir()); fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
+  const a = path.join(root, 'a'), b = path.join(root, 'b');
+  fs.mkdirSync(a); fs.mkdirSync(b);
+  const auth = createAuth({ file: path.join(a, 'devdeck.db') });
+  auth.createUser('tester', password);
+  const uid = auth.users()[0].id;
+  const { secret } = auth.startMfa(uid);
+  auth.confirmMfa(uid, totp(secret, Date.now() - 30_000));
+  auth.close();
+  // Restore only the database into a fresh folder, without the vault key that sealed the TOTP seed.
+  fs.copyFileSync(path.join(a, 'devdeck.db'), path.join(b, 'devdeck.db'));
+  const restored = createAuth({ file: path.join(b, 'devdeck.db') });
+  const pending = ticket(restored.login('127.0.0.1', 'tester', password));
+  const result = restored.loginMfa('127.0.0.1', pending, totp('', Date.now()));
+  assert.ok('error' in result, 'empty decrypted secret must never verify');
+  restored.close();
 });
 
 test('session revocation is scoped to its user and logout invalidates the token', () => {

@@ -11,12 +11,12 @@ import { scanProject, pathKey } from './scan.ts';
 import * as git from './git.ts';
 import { createDb } from './db.ts';
 import { createDeploys } from './deploy.ts';
-import { pickFolder, openPath, openInVsCode, desktopShortcut, autostartEnabled, setAutostart, syncAutostart, type LaunchCtx } from './platform.ts';
+import { pickFolder, openPath, openInVsCode, desktopShortcut, autostartEnabled, setAutostart, syncAutostart, restrict, restrictDir, type LaunchCtx } from './platform.ts';
 import { createAudit, describe } from './audit.ts';
 import { createAuth, isLoopback, isSecure, lanAddresses, type Session } from './auth.ts';
 import { checkProject, fillEnv } from './requirements.ts';
 import {
-  config, save, publicConfig, rescan, cleanService, detectXampp, broadcast, clients, fail, isDir,
+  config, save, publicConfig, rescan, cleanService, detectXampp, rediscoverStack, broadcast, clients, fail, isDir,
   ROOT, DATA, PORT, HOST, MYSQL_BIN, type HttpError,
 } from './core.ts';
 import {
@@ -80,6 +80,24 @@ const hostOk = (host = '') => {
   const name = host.slice(0, i).toLowerCase();
   return name === 'localhost' || name === '127.0.0.1' || name === '[::1]' || name === os.hostname().toLowerCase() || lanAddresses().includes(name);
 };
+// A local reverse proxy makes remote clients look like loopback; forwarding headers mean the request is not local.
+const FORWARD_HEADERS = ['forwarded', 'via', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip'];
+const isLocalRequest = (req: IncomingMessage) => isLoopback(req.socket.remoteAddress) && !FORWARD_HEADERS.some((h) => req.headers[h] !== undefined);
+// Resolve symlinks and only accept regular files that live inside one of the allowed project/app roots.
+const realInside = (file: string, roots: string[]): string | null => {
+  let real: string;
+  try {
+    real = fs.realpathSync(file);
+    if (!fs.statSync(real).isFile()) return null;
+  } catch { return null; }
+  for (const root of roots) {
+    try {
+      const r = fs.realpathSync(root);
+      if (real === r || real.startsWith(r + path.sep)) return real;
+    } catch {}
+  }
+  return null;
+};
 // HTTPS only when the host PC points config.json "tls" at a certificate and key. A bad path stops the start: never fall back to plain HTTP silently.
 const tls = (() => {
   if (!config.tls) return null;
@@ -131,13 +149,16 @@ function serveStatic(res: ServerResponse, pathname: string) {
 }
 
 function serveIcon(res: ServerResponse, id: string | null) {
-  const icon = config.projects.find((p) => p.id === id)?.icon;
-  if (!icon) return send(res, 404, 'no icon');
-  fs.readFile(icon, (err, data) => {
+  const project = config.projects.find((p) => p.id === id);
+  const icon = project?.icon;
+  if (!project || !icon) return send(res, 404, 'no icon');
+  const real = realInside(icon, [project.path, ...project.apps.map((a) => a.path)]);
+  if (!real) return send(res, 404, 'no icon');
+  fs.readFile(real, (err, data) => {
     if (err) return send(res, 404, 'no icon');
     // Icons come from other projects' folders; an SVG must never run script on this origin.
     res.writeHead(200, {
-      'content-type': ({ '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' } as Record<string, string>)[path.extname(icon).toLowerCase()] || 'application/octet-stream',
+      'content-type': ({ '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' } as Record<string, string>)[path.extname(real).toLowerCase()] || 'application/octet-stream',
       'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox",
       'x-content-type-options': 'nosniff',
       'cache-control': 'max-age=300',
@@ -148,9 +169,11 @@ function serveIcon(res: ServerResponse, id: string | null) {
 
 // ---------- host-PC helpers ----------
 const knownPath = (p: string) => config.projects.some((x) => x.path === p || x.apps.some((a) => a.path === p)) || config.services.some((x) => x.cwd === p);
-// Only .env files the scan found inside a known project can be read or written.
+// Only .env files the scan found inside a known project can be read or written, and only while their real path stays inside it.
 const envFile = (file: string) => {
-  if (!config.projects.some((p) => p.envFiles?.includes(file)) || !fs.existsSync(file)) throw fail('Not a known .env file', 403);
+  const p = config.projects.find((x) => x.envFiles?.includes(file));
+  if (!p) throw fail('Not a known .env file', 403);
+  if (!realInside(file, [p.path, ...p.apps.map((a) => a.path)])) throw fail('Not a known .env file', 403);
   return file;
 };
 function tail(file: string, bytes = 96_000) {
@@ -193,19 +216,28 @@ const deploys = createDeploys({
   saveSecrets: save,
 });
 
+let backupBusy = false;
 async function backupTick() {
+  if (backupBusy) return;
   const b = config.backup;
   if (!b?.enabled || Date.now() - (b.lastRun || 0) < b.everyHours * 3600_000) return;
   if (!(await listeningPids())[3306]) return; // MySQL off: try again next tick
-  b.lastRun = Date.now();
-  const result: string[] = b.lastResult = [];
+  backupBusy = true;
+  const started = Date.now();
+  const result: string[] = [];
   try {
-    for (const d of (await db.databases()).filter((x) => !x.system)) {
-      try { await db.backup(d.name, '-auto'); result.push(d.name); } catch (e) { result.push(`${d.name}: ${(e as Error).message}`); }
-    }
-    db.prune(b.keep);
-  } catch (e) { result.push((e as Error).message); }
-  save();
+    try {
+      for (const d of (await db.databases()).filter((x) => !x.system)) {
+        try { await db.backup(d.name, '-auto'); result.push(d.name); } catch (e) { result.push(`${d.name}: ${(e as Error).message}`); }
+      }
+      db.prune(b.keep);
+    } catch (e) { result.push((e as Error).message); }
+  } finally {
+    backupBusy = false;
+    // The schedule may have been edited while the backup was running; record on the current object.
+    const current = config.backup;
+    if (current) { current.lastRun = started; current.lastResult = result; save(); }
+  }
 }
 setInterval(() => backupTick().catch(console.error), 60_000);
 
@@ -222,12 +254,15 @@ async function refreshGit() {
   gitBusy = true;
   try {
     const next: Record<string, GitSummary> = {};
+    let branchChanged = false;
     await Promise.all(config.projects.filter((p) => git.isRepo(p.path)).map(async (p) => {
       try {
         const s = await git.status(p.path);
+        if (p.branch !== s.branch) { p.branch = s.branch; branchChanged = true; }
         next[p.id] = { branch: s.branch, upstream: s.upstream, ahead: s.ahead, behind: s.behind, changed: s.files.length };
       } catch {}
     }));
+    if (branchChanged) save(); // webhooks compare against the live branch
     if (JSON.stringify(next) !== JSON.stringify(gitSummary)) { gitSummary = next; broadcast({ t: 'git', git: gitSummary }); }
   } finally { gitBusy = false; }
 }
@@ -235,6 +270,7 @@ setInterval(refreshGit, 8000);
 
 // ---------- accounts ----------
 fs.mkdirSync(DATA, { recursive: true });
+restrictDir(DATA);
 const auth = createAuth({ file: path.join(DATA, 'devdeck.db') });
 const audit = createAudit({ file: path.join(DATA, 'devdeck.db') });
 // On the host PC you manage every account; from another PC only your own.
@@ -248,11 +284,15 @@ const api: Record<string, Route> = {
     // Only user choices are editable; structure always comes from disk.
     if (Array.isArray(roots)) config.roots = config.roots.filter((r) => roots.includes(r));
     if (Array.isArray(manual)) config.manual = config.manual.filter((r) => manual.includes(r));
-    const byId = new Map((Array.isArray(projects) ? projects as Partial<Project>[] : []).map((p) => [p.id, p]));
+    if (projects !== undefined && !Array.isArray(projects)) throw fail('Invalid projects');
+    const list = (Array.isArray(projects) ? projects : []) as Partial<Project>[];
+    if (list.some((p) => !p || typeof p !== 'object' || Array.isArray(p))) throw fail('Invalid projects');
+    const byId = new Map(list.map((p) => [p.id, p]));
     config.projects = config.projects.map((p) => {
       const n = byId.get(p.id);
       if (!n) return p;
-      const apps = new Map(n.apps?.map((a) => [a.id, a]));
+      if (n.apps !== undefined && !Array.isArray(n.apps)) throw fail('Invalid apps');
+      const apps = new Map((n.apps || []).filter((a) => a && typeof a === 'object').map((a) => [a.id, a]));
       return {
         ...p, name: String(n.name || p.name).slice(0, 80), hidden: !!n.hidden,
         services: Array.isArray(n.services) ? n.services.filter((id) => config.services.some((s) => s.id === id)) : p.services,
@@ -334,20 +374,28 @@ const api: Record<string, Route> = {
     if (!svc.cmd) throw fail('Command is required.');
     const i = config.services.findIndex((x) => x.id === svc.id);
     if (i >= 0) config.services[i] = svc; else config.services.push(svc);
+    if (config.removedServices?.includes(svc.id)) config.removedServices = config.removedServices.filter((x) => x !== svc.id);
     save(); checkHealth();
     return config;
   },
   'POST /api/services/remove': ({ id }) => {
-    for (const r of terms.values()) if (r.serviceId === id) handle({ t: 'close', id: r.id });
-    config.services = config.services.filter((x) => x.id !== id);
+    const svcId = str(id);
+    for (const r of terms.values()) if (r.serviceId === svcId) handle({ t: 'close', id: r.id });
+    config.services = config.services.filter((x) => x.id !== svcId);
+    config.removedServices = [...new Set([...(config.removedServices || []), svcId])];
     save();
     return config;
   },
   'POST /api/services/detect-xampp': ({ path: dir }) => {
-    const found = detectXampp(dir ? path.resolve(str(dir)) : undefined);
+    const requested = dir ? path.resolve(str(dir)) : undefined;
+    const found = detectXampp(requested);
     if (!found.length) throw fail('XAMPP or MySQL/MariaDB not found. Install XAMPP (apachefriends.org) or MySQL, or pick the XAMPP folder.', 404);
-    for (const svc of found) if (!config.services.some((x) => x.id === svc.id)) config.services.push(svc);
-    save(); checkHealth();
+    if (requested) rediscoverStack(requested);
+    for (const svc of found) {
+      if (!config.services.some((x) => x.id === svc.id)) config.services.push(svc);
+      if (config.removedServices?.includes(svc.id)) config.removedServices = config.removedServices.filter((x) => x !== svc.id);
+    }
+    save(); rescan(); checkHealth();
     return config;
   },
   'POST /api/log': ({ path: p }) => {
@@ -370,8 +418,12 @@ const api: Record<string, Route> = {
     // Keep the previous version: a bad save must never lose secrets.
     const dir = path.join(DATA, 'env-backups');
     fs.mkdirSync(dir, { recursive: true });
-    fs.copyFileSync(f, path.join(dir, `${path.basename(path.dirname(f))}${path.basename(f)}.${Date.now()}`));
+    restrictDir(dir);
+    const backup = path.join(dir, `${path.basename(path.dirname(f))}${path.basename(f)}.${Date.now()}`);
+    fs.copyFileSync(f, backup);
+    restrict(backup);
     fs.writeFileSync(f, str(text));
+    rescan(); // .env changes the DB name and requirement checks
     return { ok: true };
   },
 
@@ -436,6 +488,8 @@ const api: Record<string, Route> = {
   'POST /api/git/status': async ({ projectId }) => {
     const dir = repoOf(projectId);
     const [st, history] = await Promise.all([git.status(dir), git.log(dir)]);
+    const p = config.projects.find((x) => x.id === projectId);
+    if (p && p.branch !== st.branch) { p.branch = st.branch; save(); }
     return { ...st, log: history };
   },
   'POST /api/git/diff': async ({ projectId, file }) => {
@@ -549,12 +603,12 @@ const LOCAL_ONLY = new Set(['POST /api/pick-folder', 'POST /api/open', 'POST /ap
   'POST /api/autostart', 'POST /api/resume', 'POST /api/shortcut', 'POST /api/users/create', 'POST /api/users/delete',
   'POST /api/folders', 'POST /api/remote-shell', 'POST /api/deploy/hook', 'POST /api/deploy/notify']);
 // Anything that runs commands (shell terminals, service commands, phpMyAdmin) is refused from another machine unless the host allows it.
-const REMOTE_SHELL = new Set(['POST /api/services', 'POST /api/services/remove', 'POST /api/deploy/clone']);
+const REMOTE_SHELL = new Set(['POST /api/services', 'POST /api/services/remove', 'POST /api/services/detect-xampp', 'POST /api/deploy/clone']);
 // Routes an API token may call (scripts, CI): deploys only, never terminals or files.
 const TOKEN_ROUTES = new Set(['POST /api/deploy/list', 'POST /api/deploy/start', 'POST /api/deploy/rollback']);
 // POST routes that only read: not worth a line in the audit log.
 const READS = new Set(['POST /api/deploy/list', 'POST /api/tokens', 'POST /api/log', 'POST /api/docker/logs', 'POST /api/env/read', 'POST /api/db/list',
-  'POST /api/requirements', 'POST /api/git/status', 'POST /api/git/diff', 'POST /api/git/show', 'POST /api/services/detect-xampp', 'POST /api/pick-folder']);
+  'POST /api/requirements', 'POST /api/git/status', 'POST /api/git/diff', 'POST /api/git/show', 'POST /api/pick-folder']);
 const SHELL_OFF = 'Remote shell access is off. Turn on "allowRemoteShell" on the host PC to use this from another device.';
 const shellBlocked = (local: boolean) => !local && !config.allowRemoteShell;
 const PUBLIC = new Set(['/login.html', '/style.css']);
@@ -585,9 +639,19 @@ async function webhook(req: IncomingMessage, res: ServerResponse) {
   if (!deploys.verify(id, raw, req.headers['x-hub-signature-256'])) return send(res, 401, { error: 'Bad signature' });
   if (req.headers['x-github-event'] === 'ping') return send(res, 200, { ok: true, pong: true });
   const body = parseObject(raw);
-  const branch = config.projects.find((p) => p.id === id)?.branch;
-  // A push to some other branch is not a deploy of this checkout.
-  if (typeof body.ref === 'string' && branch && body.ref !== `refs/heads/${branch}`) return send(res, 200, { ok: true, skipped: `push to ${body.ref}` });
+  const proj = config.projects.find((p) => p.id === id);
+  if (!proj) return send(res, 401, { error: 'Bad signature' });
+  let branch = proj.branch;
+  if (git.isRepo(proj.path)) {
+    try {
+      branch = (await git.status(proj.path)).branch;
+      if (proj.branch !== branch) { proj.branch = branch; save(); }
+    } catch {}
+  }
+  // A push to some other branch (or to a detached checkout) is not a deploy of this checkout.
+  if (typeof body.ref === 'string' && (!branch || body.ref !== `refs/heads/${branch}`)) {
+    return send(res, 200, { ok: true, skipped: branch ? `push to ${body.ref}` : 'detached HEAD' });
+  }
   audit.record('webhook', req.socket.remoteAddress || '', 'POST /hooks/deploy', `projectId=${id}`);
   try { send(res, 202, { id: (await deploys.start(id, 'webhook')).id }); }
   catch (e) { send(res, (e as HttpError).status || 500, { error: (e as Error).message }); }
@@ -601,7 +665,7 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
   const { pathname } = url;
   const key = `${req.method} ${pathname}`;
   const ip = req.socket.remoteAddress || '';
-  const local = isLoopback(ip);
+  const local = isLocalRequest(req);
   // A script with an API token has no cookie and no Origin header; it only gets the routes in TOKEN_ROUTES.
   const bearer = TOKEN_ROUTES.has(key) && String(req.headers.authorization).startsWith('Bearer ');
   const viaToken = bearer ? auth.tokenSession(req.headers.authorization) : null;
@@ -692,19 +756,31 @@ server.on('upgrade', (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 });
 wss.on('connection', (ws, req) => {
+  const local = isLocalRequest(req);
   clients.add(ws);
   socketSessions.set(ws, req);
   ws.send(JSON.stringify({ t: 'init', health, git: gitSummary, docker, stats, machine, terms: [...terms.values()].map((r) => ({ ...meta(r), buf: r.buf })) }));
+  refreshDocker().catch(() => {});
   ws.on('message', (raw) => {
     if (!auth.session(req)) { disconnectRevokedSessions(); return; }
     let msg: ClientMsg;
     try { msg = JSON.parse(String(raw)); } catch { return; }
     if (!msg || typeof msg.t !== 'string') return;
     const reply = (message: string) => { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify({ t: 'error', message })); };
-    // A shell (no script, not a service) is arbitrary command execution: spawning one or typing into one needs allowRemoteShell.
-    const term = msg.t === 'input' ? terms.get(msg.id) : undefined;
-    if (shellBlocked(isLoopback(req.socket.remoteAddress)) && ((msg.t === 'spawn' && !msg.script) || (term && !term.script && !term.serviceId))) return reply(SHELL_OFF);
-    void handle(msg, reply);
+    // Shells, service commands, installs and host Docker/kill actions need allowRemoteShell.
+    // Project script terminals (with a script and no serviceId) may still be started/typed into/restarted/closed.
+    const blocked = shellBlocked(local);
+    if (blocked) {
+      const term = terms.get(typeof (msg as { id?: unknown }).id === 'string' ? (msg as { id: string }).id : '');
+      const scriptTerm = !!term && !!term.script && !term.serviceId;
+      const deny =
+        msg.t === 'spawn' ? !msg.script
+          : ['startService', 'stopService', 'restartService', 'install', 'docker', 'killPid', 'startAll', 'stopAll'].includes(msg.t) ? true
+            : ['input', 'restart', 'kill', 'close'].includes(msg.t) ? !scriptTerm
+              : false;
+      if (deny) return reply(SHELL_OFF);
+    }
+    void handle(msg, reply, { allowServices: !blocked });
   });
   ws.on('error', () => ws.terminate());
   ws.on('close', () => { clients.delete(ws); socketSessions.delete(ws); });
@@ -712,8 +788,8 @@ wss.on('connection', (ws, req) => {
 
 // ---------- startup ----------
 if (config.roots.length || config.manual.length) rescan();
-// XAMPP installed? Its MySQL and Apache (phpMyAdmin) show up as services without any setup.
-for (const svc of detectXampp()) if (!config.services.some((x) => x.id === svc.id)) { config.services.push(svc); save(); }
+// XAMPP installed? Its MySQL and Apache (phpMyAdmin) show up as services without any setup, unless the user removed them.
+for (const svc of detectXampp()) if (!config.removedServices?.includes(svc.id) && !config.services.some((x) => x.id === svc.id)) { config.services.push(svc); save(); }
 const apacheSvc = config.services.find((s) => s.id === 'xampp-apache');
 if (apacheSvc && apacheSvc.name !== 'phpMyAdmin') { Object.assign(apacheSvc, { name: 'phpMyAdmin', url: '/phpmyadmin/' }); save(); }
 const mysqlSvc = config.services.find((s) => s.id === 'xampp-mysql');

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { findExe } from './platform.ts';
 import type { GitCommit, GitFile, GitStatus } from './types.ts';
@@ -22,6 +23,19 @@ const git = (cwd: string, args: string[], { allowFail = false, timeout = 30_000 
       if (err && !allowFail) return reject(fail((stderr || err.message).trim()));
       resolve(stdout);
     });
+});
+
+// Same git invocation as above, but with stdin for --pathspec-from-file=- (avoids Windows' ~32k argv limit).
+const gitInput = (cwd: string, args: string[], input: string) => new Promise<string>((resolve, reject) => {
+  if (!GIT) return reject(fail('Git executable not found on PATH.', 404));
+  const p = spawn(GIT, ['--literal-pathspecs', '-c', 'core.quotepath=false', '-c', 'color.ui=false', ...args],
+    { cwd, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+  let out = '', err = '';
+  p.stdout.on('data', (d: Buffer) => { out += d; });
+  p.stderr.on('data', (d: Buffer) => { err += d; });
+  p.on('error', reject);
+  p.on('close', (code) => code === 0 ? resolve(out) : reject(fail((err || `git exited with ${code}`).trim())));
+  p.stdin.end(input);
 });
 
 export const isRepo = (dir: string) => fs.existsSync(path.join(dir, '.git'));
@@ -85,8 +99,17 @@ export async function commit(dir: string, message: string, files: string[]) {
   // A rename must remove its old path in the same commit. Unselected staged
   // changes stay in the index and are excluded by --only.
   const paths = [...new Set(selected.flatMap((f) => f.from && (f.x === 'R' || f.y === 'R') ? [f.path, f.from] : [f.path]))];
-  await git(dir, ['add', '-A', '--', ...selected.map((f) => f.path)]);
-  return git(dir, ['commit', '--only', '-m', message, '--', ...paths]);
+  const nul = (list: string[]) => list.join('\0') + '\0';
+  await gitInput(dir, ['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], nul(selected.map((f) => f.path)));
+  // The commit message goes through a temp file too, so a huge message cannot hit argv limits either.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-commit-'));
+  const msgFile = path.join(tmp, 'message.txt');
+  try {
+    fs.writeFileSync(msgFile, message, { mode: 0o600 });
+    return await gitInput(dir, ['commit', '--only', '-F', msgFile, '--pathspec-from-file=-', '--pathspec-file-nul'], nul(paths));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 }
 
 const REMOTE = { fetch: ['fetch', '--prune'], pull: ['pull', '--ff-only'], push: ['push'] } as const;

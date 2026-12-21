@@ -140,7 +140,7 @@ export function processTable(rows: ProcRow[]): string {
       const s = state.stats[r.key];
       const hist = state.history.series[r.key] || [];
       const up = r.startedAt ? Date.now() - r.startedAt : 0;
-      return `<div class="proc-row${r.meta ? ' click' : ''}" ${r.meta ? `tabindex="0" data-act="focus" data-tid="${r.meta.id}"` : ''}>
+      return `<div class="proc-row${r.meta ? ' click' : ''}" ${r.meta ? `role="button" tabindex="0" data-act="focus" data-tid="${r.meta.id}"` : ''}>
         <span class="proc-name"><span class="dot running"></span><span><b>${esc(r.label)}</b><small>${esc(r.sub)}</small></span></span>
         <span class="proc-up"><span class="bar"><i style="width:${Math.max((up / longest) * 100, 2).toFixed(1)}%"></i></span>${since(r.startedAt) || '?'}</span>
         <span class="proc-metric">${sparkline(hist, 'cpu', 1)}<span data-stat-cpu="${r.key}">${fmtPct(s?.cpu)}</span></span>

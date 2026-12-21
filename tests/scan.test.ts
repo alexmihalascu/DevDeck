@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { scanAll, merge } from '../scan.ts';
+import { scanAll, merge, installState } from '../scan.ts';
 
 test('workspace and manual imports do not duplicate a project', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-scan-test-'));
@@ -50,4 +50,16 @@ test('unreachable manual folder keeps its settings; BOM in package.json is toler
   assert.equal(merged[0].name, 'Mine');
   assert.equal(merged[0].missing, true);
   assert.deepEqual(merge([old], [], []), []);
+});
+
+test('workspace dependencies hoisted to the repo root count as installed', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-scan-test-'));
+  t.after(() => { assert.equal(path.dirname(root), os.tmpdir()); fs.rmSync(root, { recursive: true, force: true }); });
+  const app = path.join(root, 'packages', 'web');
+  fs.mkdirSync(app, { recursive: true });
+  fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ private: true, workspaces: ['packages/*'] }));
+  fs.writeFileSync(path.join(app, 'package.json'), JSON.stringify({ scripts: { dev: 'x' }, dependencies: { left: '1' } }));
+  fs.mkdirSync(path.join(root, 'node_modules', 'left'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'node_modules', 'left', 'package.json'), '{}');
+  assert.equal(installState(app), 'ok');
 });

@@ -27,6 +27,8 @@ export const run = (file: string, args: string[]) => new Promise<string>((resolv
 
 /** Owner-only permissions for files with secrets (POSIX; Windows keeps the profile's ACL). */
 export const restrict = (file: string) => { if (!WIN) try { fs.chmodSync(file, 0o600); } catch {} };
+/** Owner-only permissions for directories holding secrets (POSIX). */
+export const restrictDir = (dir: string) => { if (!WIN) try { fs.chmodSync(dir, 0o700); } catch {} };
 
 // ---------- finding programs ----------
 /** Where `name` could be: every PATH directory x (.exe/.com from PATHEXT on Windows, nothing elsewhere). */
@@ -166,7 +168,7 @@ export function killTreeSync(pid: number) {
 
 // ---------- listening ports ----------
 const into = (map: Record<string, number>, port: string, pid: number) => { map[port] ??= pid; };
-/** `netstat -ano -p TCP`: the foreign address of a listener is 0.0.0.0:0 or [::]:0; the state word is localized. */
+/** `netstat -ano`: the foreign address of a listener is 0.0.0.0:0 or [::]:0; the state word is localized. */
 export function parseNetstat(text: string): Record<string, number> {
   const map: Record<string, number> = {};
   for (const line of text.split('\n')) {
@@ -195,7 +197,8 @@ export function parseSs(text: string): Record<string, number> {
   return map;
 }
 export async function listeningPids(): Promise<Record<string, number>> {
-  if (WIN) return parseNetstat(await run(path.join(SYS, 'NETSTAT.EXE'), ['-ano', '-p', 'TCP']));
+  // No -p TCP: on Windows that hides TCPv6 listeners ([::1]:port). parseNetstat ignores UDP rows.
+  if (WIN) return parseNetstat(await run(path.join(SYS, 'NETSTAT.EXE'), ['-ano']));
   // ponytail: lsof shows only your own processes unless run as root, which is the set Devdeck cares about.
   if (P === 'linux') { const m = parseSs(await run('ss', ['-ltnp'])); if (Object.keys(m).length) return m; }
   return parseLsof(await run('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pn']));
@@ -320,8 +323,17 @@ export function autostartEntry(ctx: LaunchCtx, platform: Platform = P, home = os
 }
 const write = (file: string, content: string, mode?: number) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, content, { mode });
+  // Windows Script Host reads ANSI or UTF-16LE with BOM, never UTF-8: encode .vbs as UTF-16LE so non-ASCII paths work.
+  const data = file.toLowerCase().endsWith('.vbs')
+    ? Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(content, 'utf16le')])
+    : content;
+  fs.writeFileSync(file, data, { mode });
   if (mode) fs.chmodSync(file, mode);
+};
+const readWritten = (file: string) => {
+  const buf = fs.readFileSync(file);
+  if (file.toLowerCase().endsWith('.vbs') && buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return buf.subarray(2).toString('utf16le');
+  return buf.toString('utf8');
 };
 export const autostartEnabled = (ctx: LaunchCtx) => fs.existsSync(autostartEntry(ctx).file);
 export function setAutostart(on: boolean, ctx: LaunchCtx) {
@@ -333,7 +345,7 @@ export function setAutostart(on: boolean, ctx: LaunchCtx) {
 /** An existing entry written by an older Devdeck (or for another node/folder) is rewritten to the current one. */
 export function syncAutostart(ctx: LaunchCtx) {
   const e = autostartEntry(ctx);
-  try { if (fs.readFileSync(e.file, 'utf8') !== e.content) setAutostart(true, ctx); } catch {}
+  try { if (readWritten(e.file) !== e.content) setAutostart(true, ctx); } catch {}
 }
 
 /** Desktop icon that starts Devdeck and opens it: .lnk (Windows), .command (macOS), .desktop (Linux). Returns its path. */
@@ -394,8 +406,8 @@ export function detectStack(dir?: string, platform: Platform = P, exists: (f: st
       const conf = win ? j('mysql', 'bin', 'my.ini') : j('etc', 'my.cnf');
       services.push(win ? {
         id: 'xampp-mysql', name: 'MySQL', cwd: j('mysql'), port: 3306, url: pma ? '/phpmyadmin/' : '',
-        cmd: `& '${j('mysql', 'bin', 'mysqld.exe')}' --defaults-file='${conf}' --standalone`,
-        stopCmd: `& '${j('mysql', 'bin', 'mysqladmin.exe')}' -u root shutdown`,
+        cmd: `& ${quoteArg(j('mysql', 'bin', 'mysqld.exe'), platform)} --defaults-file=${quoteArg(conf, platform)} --standalone`,
+        stopCmd: `& ${quoteArg(j('mysql', 'bin', 'mysqladmin.exe'), platform)} -u root shutdown`,
         logs: [j('mysql', 'data', 'mysql_error.log')],
       } : {
         id: 'xampp-mysql', name: 'MySQL', cwd: root, port: 3306, url: pma ? '/phpmyadmin/' : '',
@@ -406,7 +418,7 @@ export function detectStack(dir?: string, platform: Platform = P, exists: (f: st
     }
     if (exists(win ? j('apache', 'bin', 'httpd.exe') : j('bin', 'httpd'))) services.push(win ? {
       id: 'xampp-apache', name: 'phpMyAdmin', cwd: j('apache'), port: 80, url: '/phpmyadmin/',
-      cmd: `& '${j('apache', 'bin', 'httpd.exe')}'`, stopCmd: '',
+      cmd: `& ${quoteArg(j('apache', 'bin', 'httpd.exe'), platform)}`, stopCmd: '',
       logs: [j('apache', 'logs', 'error.log'), j('apache', 'logs', 'access.log')],
     } : {
       id: 'xampp-apache', name: 'phpMyAdmin', cwd: root, port: 80, url: '/phpmyadmin/',

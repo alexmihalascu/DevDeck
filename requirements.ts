@@ -100,19 +100,22 @@ export function checkProject(p: Project, ctx: Context): Requirement[] {
     try { files = fs.readdirSync(dir); } catch { continue; }
     for (const ex of files.filter((f) => EXAMPLE_RE.test(f))) {
       const env = path.join(dir, '.env');
-      const want = envKeys(fs.readFileSync(path.join(dir, ex), 'utf8'));
+      let want: Set<string>;
+      try { want = envKeys(fs.readFileSync(path.join(dir, ex), 'utf8')); } catch { continue; }
+      const id = `env:${dir}:${ex}`;
       if (!fs.existsSync(env)) {
         out.push({
-          id: `env:${dir}`, label: `${rel(path.join(dir, '.env'))}`, status: 'fail',
+          id, label: `${rel(path.join(dir, '.env'))}`, status: 'fail',
           detail: `Missing. ${ex} lists ${want.size} variable${want.size === 1 ? '' : 's'}.`,
           fix: { kind: 'env', arg: path.join(dir, ex), label: `Create from ${ex}` },
         });
         continue;
       }
-      const have = envKeys(fs.readFileSync(env, 'utf8'));
+      let have: Set<string>;
+      try { have = envKeys(fs.readFileSync(env, 'utf8')); } catch { continue; }
       const missing = [...want].filter((k) => !have.has(k));
       out.push({
-        id: `env:${dir}`, label: `${rel(env)} complete`, status: missing.length ? 'warn' : 'ok',
+        id, label: `${rel(env)} complete`, status: missing.length ? 'warn' : 'ok',
         detail: missing.length ? `Missing from ${ex}: ${missing.slice(0, 6).join(', ')}${missing.length > 6 ? ` +${missing.length - 6}` : ''}` : `Has every key from ${ex}`,
         fix: missing.length ? { kind: 'env', arg: path.join(dir, ex), label: 'Add missing keys' } : undefined,
       });

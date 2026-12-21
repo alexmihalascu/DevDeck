@@ -8,8 +8,8 @@ import { fail } from './core.ts';
 import { shellSpec, restrict } from './platform.ts';
 import type { Deployment, Project } from './types.ts';
 
-const PMS = ['npm', 'pnpm', 'yarn', 'bun'];
-const LOCKS = new Set(['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb']);
+const PMS = ['npm', 'pnpm', 'yarn', 'bun', 'composer'];
+const LOCKS = new Set(['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb', 'composer.json', 'composer.lock']);
 const KEEP = 50;      // deployments kept per project
 const LOG_MAX = 64_000;
 
@@ -64,7 +64,9 @@ export function createDeploys(d: Deps) {
   const runPm = (cwd: string, pm: string, script?: string) => new Promise<string>((resolve, reject) => {
     if (!PMS.includes(pm)) return resolve('');
     if (script !== undefined && !/^[\w:.-]+$/.test(script)) return reject(new Error('Bad script name'));
-    const cmd = script === undefined ? `${pm} install` : `${pm} run ${script}`;
+    const cmd = pm === 'composer'
+      ? (script === undefined ? 'composer install' : `composer run-script ${script}`)
+      : (script === undefined ? `${pm} install` : `${pm} run ${script}`);
     // npm & co are .cmd shims on Windows (need PowerShell); on macOS/Linux a plain sh does it.
     const { file, args } = shellSpec(cmd, 'exec');
     execFile(file, args, { cwd, windowsHide: true, timeout: 600_000, maxBuffer: 8 << 20 },
@@ -80,8 +82,8 @@ export function createDeploys(d: Deps) {
 
   async function execute(id: number, p: Project, trigger: Deployment['trigger'], target?: string) {
     const dir = p.path;
-    const from = await git.head(dir);
     try {
+      const from = await git.head(dir);
       if (p.db) {
         try { append(id, `Database backup: ${await d.backup(p.db)}`); }
         catch (e) { append(id, `Database backup skipped (${(e as Error).message}); the deploy continues without it`); }
@@ -90,8 +92,8 @@ export function createDeploys(d: Deps) {
       else append(id, tail(await git.remote(dir, 'pull')));
       const to = await git.head(dir);
       db.prepare('UPDATE deployments SET to_commit = ? WHERE id = ?').run(to, id);
-      if (from && to && from !== to) {
-        for (const a of appsToInstall(p, await git.changedBetween(dir, from, to))) {
+      if (to && from !== to) { // from=null on an unborn repo: the first pull still needs install/build
+        for (const a of appsToInstall(p, await git.changedBetween(dir, from || '4b825dc642cb6eb9a060e54bf8d69288fbee4904', to))) {
           append(id, `Dependencies changed in ${a.name}: ${a.pm} install`);
           append(id, await runPm(a.path, a.pm));
         }
@@ -105,14 +107,16 @@ export function createDeploys(d: Deps) {
       append(id, await d.restart(p.id));
       db.prepare("UPDATE deployments SET status = 'ok', ended = ? WHERE id = ?").run(Date.now(), id);
     } catch (e) {
-      append(id, `Failed: ${(e as Error).message}`);
-      db.prepare("UPDATE deployments SET status = 'failed', ended = ? WHERE id = ?").run(Date.now(), id);
+      try { append(id, `Failed: ${(e as Error).message}`); } catch {}
+      try { db.prepare("UPDATE deployments SET status = 'failed', ended = ? WHERE id = ?").run(Date.now(), id); } catch {}
+    } finally {
+      try { db.prepare('DELETE FROM deployments WHERE project = ? AND id NOT IN (SELECT id FROM deployments WHERE project = ? ORDER BY id DESC LIMIT ?)').run(p.id, p.id, KEEP); } catch {}
+      let done: Deployment | undefined;
+      try { done = get(id); } catch {}
+      inFlight.delete(p.id);
+      try { d.changed(p.id); } catch {}
+      if (done) { try { d.notify(done, p.name); } catch {} }
     }
-    db.prepare('DELETE FROM deployments WHERE project = ? AND id NOT IN (SELECT id FROM deployments WHERE project = ? ORDER BY id DESC LIMIT ?)').run(p.id, p.id, KEEP);
-    const done = get(id)!;
-    inFlight.delete(p.id);
-    d.changed(p.id);
-    d.notify(done, p.name);
   }
 
   /** Start a deploy and return its row at once; it finishes in the background (the row says how it went). */
@@ -122,12 +126,17 @@ export function createDeploys(d: Deps) {
     if (inFlight.has(p.id)) throw fail('A deploy of this project is already running.', 409);
     if (trigger === 'rollback' && !target) throw fail('Nothing to roll back to.');
     inFlight.add(p.id);
-    const info = db.prepare("INSERT INTO deployments (project, trigger, from_commit, status, started) VALUES (?, ?, ?, 'running', ?)")
-      .run(p.id, trigger, await git.head(p.path), Date.now());
-    const id = Number(info.lastInsertRowid);
-    d.changed(p.id);
-    void execute(id, p, trigger, target);
-    return get(id)!;
+    try {
+      const info = db.prepare("INSERT INTO deployments (project, trigger, from_commit, status, started) VALUES (?, ?, ?, 'running', ?)")
+        .run(p.id, trigger, await git.head(p.path), Date.now());
+      const id = Number(info.lastInsertRowid);
+      d.changed(p.id);
+      void execute(id, p, trigger, target);
+      return get(id)!;
+    } catch (e) {
+      inFlight.delete(p.id);
+      throw e;
+    }
   }
 
   return {
@@ -143,13 +152,22 @@ export function createDeploys(d: Deps) {
     /** The webhook secret of a project, created on first use. */
     secret(projectId: string, rotate = false) {
       const all = d.secrets();
-      if (rotate || !all[projectId]) { all[projectId] = crypto.randomBytes(24).toString('hex'); d.saveSecrets(); }
+      if (!Object.hasOwn(all, projectId)) {
+        Object.defineProperty(all, projectId, { value: crypto.randomBytes(24).toString('hex'), enumerable: true, configurable: true, writable: true });
+        d.saveSecrets();
+      } else if (rotate || !all[projectId]) {
+        all[projectId] = crypto.randomBytes(24).toString('hex');
+        d.saveSecrets();
+      }
       return all[projectId];
     },
     /** GitHub-style: `X-Hub-Signature-256: sha256=<hmac of the raw body>`. */
     verify(projectId: string, raw: Buffer, header: unknown) {
-      const secret = d.secrets()[projectId];
-      if (!secret || typeof header !== 'string') return false;
+      if (!d.project(projectId)) return false;
+      const all = d.secrets();
+      if (!Object.hasOwn(all, projectId)) return false;
+      const secret = all[projectId];
+      if (typeof secret !== 'string' || !secret || typeof header !== 'string') return false;
       const want = Buffer.from(`sha256=${crypto.createHmac('sha256', secret).update(raw).digest('hex')}`);
       const got = Buffer.from(header);
       return want.length === got.length && crypto.timingSafeEqual(want, got);

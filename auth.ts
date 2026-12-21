@@ -5,7 +5,7 @@ import path from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { restrict } from './platform.ts';
-import { open, seal } from './vault.ts';
+import { openOrNull, seal } from './vault.ts';
 import type { SessionRow, UserRow } from './types.ts';
 
 // Accounts + sessions in SQLite, passwords scrypt-hashed, optional TOTP (RFC 6238) second factor.
@@ -58,8 +58,9 @@ export const totpStep = (secret: string, code: unknown, now = Date.now()): numbe
   return d === undefined ? null : Math.floor(now / 30_000) + d;
 };
 export const verifyTotp = (secret: string, code: unknown, now = Date.now()): boolean => totpStep(secret, code, now) !== null;
+// Only TLS terminated by Devdeck itself is trusted; a client-supplied X-Forwarded-Proto header is not.
 export const isSecure = (req: Pick<IncomingMessage, 'headers' | 'socket'>): boolean =>
-  req.headers['x-forwarded-proto'] === 'https' || !!(req.socket as { encrypted?: boolean }).encrypted;
+  !!(req.socket as { encrypted?: boolean }).encrypted;
 
 export const isLoopback = (addr = ''): boolean => addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 export const parseCookies = (header = ''): Record<string, string> => Object.fromEntries(header.split(';').flatMap((c) => {
@@ -108,8 +109,12 @@ export function createAuth({ file }: { file: string }) {
   const fails = new Map<string, { n: number; until: number; at: number }>();
   // Last TOTP step accepted per user: a code works once. ponytail: in memory, a restart forgets it (30 s window).
   const lastStep = new Map<number, number>();
+  // Pre-hashed dummy so an unknown username costs the same one scrypt as a known one.
+  const dummy = hashPassword('x');
   const codeOk = (u: UserRecord, code: unknown) => {
-    const s = u.totp_secret ? totpStep(open(keyDir, u.totp_secret), code) : null;
+    const secret = u.totp_secret ? openOrNull(keyDir, u.totp_secret) : null;
+    if (!secret) return false; // missing/changed vault key must fail closed, never hash an empty TOTP secret
+    const s = totpStep(secret, code);
     if (s === null || s <= (lastStep.get(u.id) ?? -1)) return false;
     lastStep.set(u.id, s);
     return true;
@@ -132,6 +137,7 @@ export function createAuth({ file }: { file: string }) {
   }
   function failed(...keys: string[]) {
     const now = Date.now();
+    for (const [key, f] of fails) if (f.until <= now && f.at + LOCK_MS <= now) fails.delete(key); // evict expired entries
     for (const key of keys) {
       const f = fails.get(key);
       const n = (f && f.at + LOCK_MS > now ? f.n : 0) + 1; // old failures expire: a counter that is never cleared cannot lock someone out for good
@@ -143,9 +149,9 @@ export function createAuth({ file }: { file: string }) {
     return until > Date.now() ? `Too many attempts. Try again in ${Math.ceil((until - Date.now()) / 60000)} min.` : null;
   };
   const ipKey = (ip: string) => `ip:${ip}`;
-  const nameKey = (name: string) => `user:${name.toLowerCase()}`;
 
   return {
+    close: () => db.close(),
     hasUsers: () => count() > 0,
     session(req: Pick<IncomingMessage, 'headers'>): Session | null {
       const t = parseCookies(req.headers.cookie).dd_session;
@@ -159,32 +165,31 @@ export function createAuth({ file }: { file: string }) {
     // Step 1: password. Returns a session, or an MFA ticket when the account has TOTP on.
     login(ip: string, username: unknown, password: unknown, agent?: unknown): LoginResult {
       const name = String(username || '').trim();
-      const lock = locked(ipKey(ip), nameKey(name));
+      // Lock per source IP only: locking a username would let any LAN client deny service to that account.
+      const lock = locked(ipKey(ip));
       if (lock) return { error: lock, status: 429 };
       const u = userByName(name);
       // Hash anyway for unknown users so timing does not reveal which names exist.
-      const ok = u ? checkPassword(password, u) : (checkPassword(password, hashPassword('x')), false);
-      if (!u || !ok) { failed(ipKey(ip), nameKey(name)); return { error: 'Wrong user or password.', status: 401 }; }
+      const ok = u ? checkPassword(password, u) : (checkPassword(password, dummy), false);
+      if (!u || !ok) { failed(ipKey(ip)); return { error: 'Wrong user or password.', status: 401 }; }
       if (u.totp_enabled) {
         for (const [key, value] of tickets) if (Date.now() - value.at > MFA_TICKET_MS) tickets.delete(key);
         const ticket = crypto.randomBytes(24).toString('hex');
         tickets.set(ticket, { userId: u.id, ip, at: Date.now() });
         return { mfa: true, ticket };
       }
-      fails.delete(nameKey(u.username)); // only this account's counter: one user's success must not clear an attacker's IP count
       return newSession(u, ip, agent);
     },
     // Step 2: the 6-digit code.
     loginMfa(ip: string, ticket: unknown, code: unknown, agent?: unknown): LoginResult {
       const t = tickets.get(String(ticket));
       const u = t && userById(t.userId);
-      const keys = [ipKey(ip), ...(u ? [nameKey(u.username)] : [])];
+      const keys = [ipKey(ip)];
       const lock = locked(...keys);
       if (lock) return { error: lock, status: 429 };
       if (!t || !u || t.ip !== ip || Date.now() - t.at > MFA_TICKET_MS) { tickets.delete(String(ticket)); return { error: 'Login expired. Start again.', status: 401 }; }
       if (!u.totp_enabled || !codeOk(u, code)) { failed(...keys); return { error: 'Wrong code.', status: 401 }; }
       tickets.delete(String(ticket));
-      fails.delete(nameKey(u.username));
       return newSession(u, ip, agent);
     },
     // API tokens: for scripts and CI. Shown once, only the hash is stored. The server accepts them on a short list of routes, never for terminals.

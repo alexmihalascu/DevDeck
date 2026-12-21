@@ -5,7 +5,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { execFile, spawn } from 'node:child_process';
-import { EXE } from './platform.ts';
+import { EXE, restrict, restrictDir } from './platform.ts';
 import type { BackupFile, DbInfo } from './types.ts';
 
 const SYSTEM = new Set(['information_schema', 'performance_schema', 'mysql', 'sys', 'phpmyadmin', 'test']);
@@ -44,6 +44,7 @@ export function createDb({ dir, bin, creds }: DbOptions) {
 
   function backups(): BackupFile[] {
     fs.mkdirSync(dir, { recursive: true });
+    restrictDir(dir);
     return fs.readdirSync(dir).flatMap((f) => {
       const info = parseBackup(f);
       if (!info) return [];
@@ -78,12 +79,16 @@ export function createDb({ dir, bin, creds }: DbOptions) {
     if (!['', '-pre-restore', '-auto', '-pre-pull'].includes(suffix)) throw fail('Bad backup kind');
     if (!(await databases()).some((d) => d.name === name)) throw fail(`Database "${name}" does not exist`, 404);
     fs.mkdirSync(dir, { recursive: true });
+    restrictDir(dir);
     const file = path.join(dir, `${name}-${stamp()}-${randomBytes(6).toString('hex')}${suffix}.sql`);
     const partial = `${file}.partial`;
     try {
+      fs.writeFileSync(partial, '', { mode: 0o600 });
+      restrict(partial);
       await run('mysqldump', ['--single-transaction', '--routines', '--triggers', '--events', '--add-drop-database', '--databases', name, `--result-file=${partial}`]);
       // Publish only completed dumps. Unique names keep concurrent backups independent.
       fs.renameSync(partial, file);
+      restrict(file);
     } catch (e) { fs.rmSync(partial, { force: true }); throw e; }
     return { file: path.basename(file), size: fs.statSync(file).size };
   }

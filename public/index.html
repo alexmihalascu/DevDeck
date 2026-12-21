@@ -51,9 +51,9 @@
     </div>
 
     <footer class="side-foot">
-      <button class="btn grow" data-act="import" data-kind="project"><i class="ph ph-download-simple"></i>Import project</button>
+      <button class="btn grow host-only" data-act="import" data-kind="project"><i class="ph ph-download-simple"></i>Import project</button>
       <button class="icon-btn" data-act="clone-project" title="Clone from a git address" aria-label="Clone from a git address"><i class="ph ph-git-fork"></i></button>
-      <button class="icon-btn" data-act="import" data-kind="root" title="Add workspace folder" aria-label="Add workspace folder"><i class="ph ph-folder-plus"></i></button>
+      <button class="icon-btn host-only" data-act="import" data-kind="root" title="Add workspace folder" aria-label="Add workspace folder"><i class="ph ph-folder-plus"></i></button>
       <button class="icon-btn" data-act="settings" title="Settings" aria-label="Settings"><i class="ph ph-gear-six"></i></button>
       <button class="icon-btn" data-act="logout" id="logout-btn" title="Sign out" hidden aria-label="Sign out"><i class="ph ph-sign-out"></i></button>
       <button class="icon-btn" data-act="theme" id="theme-btn" title="Theme" aria-label="Theme"><i class="ph ph-circle-half"></i></button>
@@ -70,7 +70,7 @@
     </section>
   </main>
 
-  <dialog id="import-dialog">
+  <dialog id="import-dialog" aria-labelledby="import-title">
     <form method="dialog" id="import-form">
       <h2 id="import-title">Import project</h2>
       <p class="muted" id="import-help"></p>
@@ -88,7 +88,7 @@
     </form>
   </dialog>
 
-  <dialog id="service-dialog">
+  <dialog id="service-dialog" aria-labelledby="service-title">
     <form id="service-form">
       <h2 id="service-title">Add service</h2>
       <p class="muted">Any long-running command. It runs in PowerShell, so <span class="mono">&amp; 'C:\path\app.exe' --flag</span> works.</p>
@@ -121,7 +121,7 @@
     </form>
   </dialog>
 
-  <dialog id="log-dialog" class="wide">
+  <dialog id="log-dialog" class="wide" aria-labelledby="log-title">
     <div class="log-head">
       <div class="grow"><h2 id="log-title"></h2><div class="row-sub mono" id="log-path"></div></div>
       <label class="follow"><input type="checkbox" id="log-follow" checked> Follow</label>
@@ -148,7 +148,7 @@
     </div>
   </dialog>
 
-  <dialog id="ask">
+  <dialog id="ask" aria-labelledby="ask-title">
     <form id="ask-form" method="dialog">
       <h2 id="ask-title"></h2>
       <p class="muted" id="ask-text"></p>
@@ -161,13 +161,13 @@
     </form>
   </dialog>
 
-  <dialog id="palette" class="palette">
+  <dialog id="palette" class="palette" aria-label="Command palette">
     <input id="palette-input" role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list" placeholder="Run a script, open a project, start a service..." autocomplete="off" spellcheck="false" aria-label="Command">
     <div id="palette-list" class="pal-list" role="listbox" aria-label="Commands"></div>
     <div class="pal-foot" aria-hidden="true"><span><kbd>↑</kbd><kbd>↓</kbd> move</span><span><kbd>Enter</kbd> run</span><span><kbd>Esc</kbd> close</span></div>
   </dialog>
 
-  <div class="offline" id="offline" hidden>Lost connection to the server. Reconnecting...</div>
+  <div class="offline" id="offline" role="status" aria-live="polite" hidden>Lost connection to the server. Reconnecting...</div>
 
   <script src="/vendor/xterm/lib/xterm.js"></script>
   <script src="/vendor/addon-fit/lib/addon-fit.js"></script>

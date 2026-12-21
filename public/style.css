@@ -309,9 +309,10 @@ dialog form > label.check { margin-top: 6px; }
   /* Sidebar becomes a drawer over the page, opened from the toolbar. */
   .sidebar {
     position: fixed; inset: 0 auto 0 0; z-index: 30; width: min(300px, 86vw);
-    transform: translateX(-100%); transition: transform .32s cubic-bezier(0.32, 0.72, 0, 1); box-shadow: var(--pop-shadow);
+    transform: translateX(-100%); visibility: hidden;
+    transition: transform .32s cubic-bezier(0.32, 0.72, 0, 1), visibility .32s; box-shadow: var(--pop-shadow);
   }
-  body.nav-open .sidebar { transform: none; }
+  body.nav-open .sidebar { transform: none; visibility: visible; }
   .scrim { display: block; position: fixed; inset: 0; z-index: 29; background: color-mix(in srgb, var(--bg) 60%, transparent); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); opacity: 0; pointer-events: none; transition: opacity .32s var(--ease); }
   body.nav-open .scrim { opacity: 1; pointer-events: auto; }
   .nav-btn { display: inline-flex; margin-left: -6px; }

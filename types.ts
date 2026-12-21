@@ -70,6 +70,8 @@ export interface Config {
   resumeRunning?: boolean;
   /** Let sessions from other PCs open shells, type into them, edit services and use phpMyAdmin. Off unless the host PC turns it on. */
   allowRemoteShell?: boolean;
+  /** Auto-detected services the user removed; startup must not re-add them. */
+  removedServices?: string[];
   /** HTTPS: paths to a PEM certificate and key, set by hand in config.json. Without it Devdeck speaks plain HTTP. */
   tls?: { cert: string; key: string };
   resume?: { appId: string; script: string }[];

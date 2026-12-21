@@ -16,8 +16,8 @@ export function dashboardPage(): string {
     return `<div class="page-inner"><div class="hero"><h1>Your projects, one place</h1>
       <p class="muted">Import a project or add the folder where you keep them. Scripts from every package.json become one-click terminals.</p></div>
       ${emptyState('ph-folders', 'No projects yet', 'Start with your workspace folder, like Desktop\\code.',
-        `<button class="btn btn-primary" data-act="import" data-kind="root"><i class="ph ph-folder-plus"></i>Add workspace</button>
-        <button class="btn" data-act="import" data-kind="project"><i class="ph ph-download-simple"></i>Import one project</button>`)}</div>`;
+        `<button class="btn btn-primary host-only" data-act="import" data-kind="root"><i class="ph ph-folder-plus"></i>Add workspace</button>
+        <button class="btn host-only" data-act="import" data-kind="project"><i class="ph ph-download-simple"></i>Import one project</button>`)}</div>`;
   }
   const failed = termsOf((m) => statusOf([m]) === 'error');
   const procs = processRows();
@@ -31,7 +31,7 @@ export function dashboardPage(): string {
     </div>
     <section><h2>Resources <span class="muted">last hour</span></h2><div data-usage="machine">${usageCharts()}</div></section>
     ${failed.length ? `<section><h2>Crashed</h2><div class="list">${failed.map((m) => `
-      <div class="list-row click" tabindex="0" data-act="focus" data-tid="${m.id}">
+      <div class="list-row click" role="button" tabindex="0" data-act="focus" data-tid="${m.id}">
         <span class="dot error"></span>
         <div class="grow"><div>${esc(m.title)}</div><div class="sub">${esc(projectOf(m.projectId)?.name)}, ${m.conflict ? `port ${m.conflict} was busy` : `exit code ${m.code}`}${m.endedAt ? `, ${fmtDur(Date.now() - m.endedAt)} ago` : ''}</div></div>
         <button class="btn sm" data-act="restart"><i class="ph ph-arrow-clockwise"></i>Restart</button>
@@ -340,7 +340,7 @@ export function servicesPage(): string {
         </div>
       </div>
       <div class="script-row"><i class="ph ph-terminal muted center"></i><span class="name">command</span><span class="cmd" title="${esc(svc.cmd)}">${esc(svc.cmd)}</span><span></span></div>
-      ${svc.logs.map((f) => `<div class="script-row click" tabindex="0" data-act="log" data-file="${esc(f)}">
+      ${svc.logs.map((f) => `<div class="script-row click" role="button" tabindex="0" data-act="log" data-file="${esc(f)}">
         <i class="ph ph-file-text muted center"></i><span class="name">${esc(f.split(/[\\/]/).pop())}</span>
         <span class="cmd" title="${esc(f)}">${esc(f)}</span><span class="meta"><span class="btn sm">View log</span></span></div>`).join('')}
     </section>`;

@@ -97,7 +97,8 @@ export function openImport(kind: 'project' | 'root') {
   $('#import-error').textContent = '';
   $<HTMLFormElement>('#import-form').reset();
   input('#import-kind').value = kind;
-  $<HTMLDialogElement>('#import-dialog').showModal();
+  const dlg = $<HTMLDialogElement>('#import-dialog');
+  if (!dlg.open) dlg.showModal();
 }
 export function openServiceDialog(svc?: Service) {
   const f = $<HTMLFormElement>('#service-form');
@@ -112,7 +113,8 @@ export function openServiceDialog(svc?: Service) {
   $('#svc-hint').textContent = '';
   $('#service-title').textContent = svc ? `Edit ${svc.name}` : 'Add service';
   $('#service-error').textContent = '';
-  $<HTMLDialogElement>('#service-dialog').showModal();
+  const dlg = $<HTMLDialogElement>('#service-dialog');
+  if (!dlg.open) dlg.showModal();
 }
 
 export function applyServiceTemplate(key: string) {
@@ -127,6 +129,7 @@ export function applyServiceTemplate(key: string) {
 type LogSource = string | { docker: string; title: string; sub: string };
 let logSource: LogSource | null = null;
 let logTimer: number | undefined;
+let logGeneration = 0;
 export async function loadLog() {
   const pre = $('#log-body');
   const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
@@ -141,17 +144,20 @@ export async function loadLog() {
   } catch (err) { $('#log-meta').textContent = (err as Error).message; }
 }
 export async function openLog(src: LogSource) {
+  const generation = ++logGeneration;
+  clearInterval(logTimer);
   logSource = src;
   $('#log-title').textContent = typeof src === 'object' ? src.title : src.split(/[\\/]/).pop() || src;
   $('#log-path').textContent = typeof src === 'object' ? src.sub : src;
   $('#log-body').textContent = '';
-  $<HTMLDialogElement>('#log-dialog').showModal();
+  const dlg = $<HTMLDialogElement>('#log-dialog');
+  if (!dlg.open) dlg.showModal();
   await loadLog();
+  if (generation !== logGeneration || !dlg.open) return;
   $('#log-body').scrollTop = $('#log-body').scrollHeight;
-  clearInterval(logTimer);
   logTimer = window.setInterval(() => { if (input('#log-follow').checked) loadLog(); }, 2000);
 }
-export const stopLogFollow = () => clearInterval(logTimer);
+export const stopLogFollow = () => { logGeneration++; clearInterval(logTimer); };
 
 // ---------- git ----------
 const statusCode = (f: GitFile) => f.untracked ? 'new' : (f.x !== ' ' ? f.x : f.y);
@@ -160,47 +166,61 @@ export async function loadGit(projectId: string, { keep = false } = {}) {
   const v = state.gitView = prev || { projectId, data: null, file: null, commit: null, diff: '', checked: new Set<string>(), output: '', message: '' };
   if (!prev) drawGit();
   try {
-    v.data = await api('POST', '/api/git/status', { projectId });
+    const data = await api('POST', '/api/git/status', { projectId });
+    if (state.gitView !== v) return; // the user switched projects while this request was in flight
+    v.data = data;
     v.error = null;
-    const paths = v.data!.files.map((f) => f.path);
+    const paths = (v.data as NonNullable<typeof v.data>).files.map((f) => f.path);
     v.checked = new Set(paths.filter((p) => !v.unchecked?.has(p)));
     if (v.file && !paths.includes(v.file)) { v.file = null; v.diff = ''; }
     if (!v.file && !v.commit && paths.length) return gitSelect({ file: paths[0] });
     if (v.file) {
       const file = v.file, diff = (await api('POST', '/api/git/diff', { projectId, file })).diff;
+      if (state.gitView !== v) return;
       if (v.file === file) v.diff = diff;
     }
-  } catch (err) { v.error = (err as Error).message; }
+  } catch (err) { if (state.gitView !== v) return; v.error = (err as Error).message; }
+  if (state.gitView !== v) return;
   drawGit();
 }
 export async function gitSelect({ file, commit }: { file?: string; commit?: string }) {
-  const v = state.gitView!;
+  const v = state.gitView;
+  if (!v) return;
   Object.assign(v, { file: file || null, commit: commit || null, diffLoading: true });
   drawGit();
   let diff: string;
   try {
     diff = (file ? await api('POST', '/api/git/diff', { projectId: v.projectId, file }) : await api('POST', '/api/git/show', { projectId: v.projectId, hash: commit })).diff;
   } catch (err) { diff = (err as Error).message; }
-  if (v.file !== (file || null) || v.commit !== (commit || null)) return; // a newer selection owns the pane now
+  if (state.gitView !== v || v.file !== (file || null) || v.commit !== (commit || null)) return; // a newer selection/project owns the pane now
   v.diff = diff;
   v.diffLoading = false;
   drawGit();
 }
 export async function gitRun(url: string, body: Record<string, unknown>) {
-  const v = state.gitView!;
+  const v = state.gitView;
+  if (!v) return;
   v.busy = true;
   v.output = 'Working...';
   drawGit();
   try { v.output = (await api('POST', url, { projectId: v.projectId, ...body })).output; v.ok = true; } catch (err) { v.output = (err as Error).message; v.ok = false; }
   v.busy = false;
+  if (state.gitView !== v) return;
   await loadGit(v.projectId, { keep: true });
 }
 export function gitCommit() {
-  const v = state.gitView!;
-  const files = v.data!.files.map((f) => f.path).filter((p) => v.checked.has(p));
+  const v = state.gitView;
+  if (!v?.data) return;
+  const files = v.data.files.map((f) => f.path).filter((p) => v.checked.has(p));
   if (!files.length) return toast('Select at least one file.', true);
   v.message = $<HTMLTextAreaElement>('#git-msg').value;
-  gitRun('/api/git/commit', { message: v.message, files }).then(() => { if (v.ok) { v.message = ''; $<HTMLTextAreaElement>('#git-msg').value = ''; drawGit(); } });
+  gitRun('/api/git/commit', { message: v.message, files }).then(() => {
+    if (state.gitView !== v || !v.ok) return;
+    v.message = '';
+    const msg = $<HTMLTextAreaElement>('#git-msg');
+    if (msg && document.querySelector('#page')?.getAttribute('data-view') === `git:${v.projectId}`) msg.value = '';
+    drawGit();
+  });
 }
 function renderDiff(text: string) {
   const lines = text.split('\n');
@@ -241,7 +261,7 @@ export function drawGit() {
         <div class="git-files">${d.files.map((f) => {
           const code = statusCode(f);
           const slash = f.path.lastIndexOf('/');
-          return `<div class="git-file${v.file === f.path ? ' active' : ''}" tabindex="0" data-act="git-file" data-file="${esc(f.path)}">
+          return `<div class="git-file${v.file === f.path ? ' active' : ''}" role="button" tabindex="0" data-act="git-file" data-file="${esc(f.path)}">
             <input type="checkbox" data-check="${esc(f.path)}" ${v.checked.has(f.path) ? 'checked' : ''} aria-label="Include ${esc(f.path)}">
             <span class="fname">${esc(f.path.slice(slash + 1))}</span><span class="fdir">${esc(f.path.slice(0, slash + 1))}</span>
             <span class="st st-${code === 'new' ? 'A' : esc(code)}">${code === 'new' ? 'U' : esc(code)}</span>
@@ -249,7 +269,7 @@ export function drawGit() {
         }).join('') || '<p class="muted small pad">Working tree clean.</p>'}</div>
         <div class="git-head"><span>History</span></div>
         <div class="git-log">${d.log.map((c) => `
-          <div class="git-commit-row${v.commit === c.hash ? ' active' : ''}" tabindex="0" data-act="git-commit-show" data-hash="${c.hash}">
+          <div class="git-commit-row${v.commit === c.hash ? ' active' : ''}" role="button" tabindex="0" data-act="git-commit-show" data-hash="${c.hash}">
             <div class="subject">${esc(c.subject)}</div>
             <div class="muted small">${esc(c.short)} · ${esc(c.author)} · ${ago(c.at)}${c.refs ? ` <span class="refs">${esc(c.refs.replace('HEAD -> ', ''))}</span>` : ''}</div>
           </div>`).join('') || '<p class="muted small pad">No commits yet.</p>'}</div>
@@ -269,19 +289,34 @@ export function drawGit() {
 // ---------- env files ----------
 export function openEnv(p: Project) {
   const prev = state.envView;
-  state.envView = { projectId: p.id, file: prev?.projectId === p.id && p.envFiles.includes(prev.file) ? prev.file : p.envFiles.find((f) => /\.env$/.test(f)) || p.envFiles[0], text: '', reveal: false, editing: false };
-  loadEnv();
+  const file = prev?.projectId === p.id && p.envFiles.includes(prev.file) ? prev.file : p.envFiles.find((f) => /\.env$/.test(f)) || p.envFiles[0];
+  if (!file) { state.envView = null; drawEnv(); return; }
+  state.envView = { projectId: p.id, file, text: '', reveal: false, editing: false };
+  void loadEnv();
 }
 export async function loadEnv() {
-  const v = state.envView!;
-  try { v.text = (await api('POST', '/api/env/read', { file: v.file })).text; v.error = null; } catch (err) { v.error = (err as Error).message; }
+  const v = state.envView;
+  if (!v) return;
+  const file = v.file;
+  try {
+    const text = (await api('POST', '/api/env/read', { file })).text;
+    if (state.envView !== v || v.file !== file) return; // user switched files while loading
+    v.text = text;
+    v.error = null;
+  } catch (err) {
+    if (state.envView !== v || v.file !== file) return;
+    v.error = (err as Error).message;
+  }
   drawEnv();
 }
 export async function saveEnv() {
-  const v = state.envView!;
+  const v = state.envView;
+  if (!v) return;
+  const file = v.file;
   const text = $<HTMLTextAreaElement>('#env-text').value;
   try {
-    await api('POST', '/api/env/write', { file: v.file, text });
+    await api('POST', '/api/env/write', { file, text });
+    if (state.envView !== v || v.file !== file) return; // don't overwrite another file's view
     Object.assign(v, { text, editing: false });
     toast('Saved. The previous version is kept in data/env-backups.');
     drawEnv();
@@ -353,7 +388,8 @@ export async function openSettings(section?: SettingsSection) {
   state.settings.mfa = null;
   if (section) store.set('settingsSection', section);
   input('#settings-search').value = '';
-  $<HTMLDialogElement>('#settings').showModal();
+  const dlg = $<HTMLDialogElement>('#settings');
+  if (!dlg.open) dlg.showModal();
   drawSettings();
   await loadSettings();
 }
@@ -495,23 +531,24 @@ export function settingsSearchKey(e: KeyboardEvent) {
 }
 
 // ---------- command palette ----------
-interface PalItem { icon: string; label: string; hint: string; run: () => void }
+interface PalItem { icon: string; label: string; hint: string; run: () => unknown }
 let palItems: PalItem[] = [], palIndex = 0;
 function paletteSource(): PalItem[] {
   const go = (pid: string, page: string) => () => { state.selected = pid; state.active[pid] = page; persist(); render(); };
   const items: PalItem[] = [];
+  const canShell = state.me.local || !!state.config.allowRemoteShell;
   for (const p of state.config.projects) {
     items.push({ icon: 'ph-folder', label: p.name, hint: 'Open project', run: go(p.id, 'overview') });
     items.push({ icon: 'ph-git-branch', label: `${p.name}: Git`, hint: state.git[p.id]?.changed ? `${state.git[p.id].changed} changed` : 'Git', run: go(p.id, 'git') });
-    if (p.apps.some((a) => a.autostart)) items.push({ icon: 'ph-play', label: `${p.name}: Start all`, hint: 'Starred scripts', run: () => { go(p.id, 'overview')(); send({ t: 'startAll', projectId: p.id }); } });
+    if (canShell && p.apps.some((a) => a.autostart)) items.push({ icon: 'ph-play', label: `${p.name}: Start all`, hint: 'Starred scripts', run: () => { go(p.id, 'overview')(); send({ t: 'startAll', projectId: p.id }); } });
     for (const a of p.apps) for (const s of a.scripts) items.push({ icon: 'ph-terminal', label: `${a.name === p.name ? p.name : `${p.name} / ${a.name}`}: ${s}`, hint: a.cmds?.[s] || '', run: () => runScript(a.id, s) });
   }
-  for (const svc of state.config.services) {
+  if (canShell) for (const svc of state.config.services) {
     const up = ['running', 'external'].includes(serviceState(svc));
     items.push({ icon: up ? 'ph-stop' : 'ph-play', label: `${up ? 'Stop' : 'Start'} ${svc.name}`, hint: 'Service', run: () => send({ t: up ? 'stopService' : 'startService', serviceId: svc.id }) });
   }
   items.push({ icon: 'ph-database', label: 'Databases and backups', hint: 'Services', run: go(SERVICES, 'overview') });
-  items.push({ icon: 'ph-download-simple', label: 'Import project', hint: 'Folder picker', run: () => openImport('project') });
+  if (state.me.local) items.push({ icon: 'ph-download-simple', label: 'Import project', hint: 'Folder picker', run: () => openImport('project') });
   items.push({ icon: 'ph-circle-half', label: 'Toggle theme', hint: '', run: nextTheme });
   items.push({ icon: 'ph-gear-six', label: 'Settings', hint: 'Theme, network, accounts', run: () => openSettings() });
   items.push({ icon: 'ph-users', label: 'Accounts and two-factor', hint: 'Settings', run: () => openSettings('accounts') });
@@ -545,5 +582,8 @@ export function paletteKey(e: KeyboardEvent) {
 export function runPalette(n: number) {
   const item = palItems[n];
   $<HTMLDialogElement>('#palette').close();
-  item?.run();
+  try {
+    const result = item?.run();
+    if (result instanceof Promise) result.catch((err: Error) => toast(err.message, true));
+  } catch (err) { toast((err as Error).message, true); }
 }
