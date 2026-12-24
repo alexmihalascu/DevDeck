@@ -1,7 +1,7 @@
 // The one place the UI keeps what it knows, plus read-only selectors and small HTML pieces built from it.
 import type {
   DbInfo, BackupFile, BackupSchedule, DockerState, GitCommit, GitStatus, GitSummary, Health, History,
-  Deployment, Machine, Me, Project, PublicConfig, Requirement, Service, SessionRow, Stats, TermMeta, UserRow,
+  Deployment, Machine, Me, Project, PublicConfig, Requirement, Service, SessionRow, Stats, TermMeta, UserRow, PortOwner,
 } from '../../types.ts';
 import { esc, fmtDur, fmtMem, fmtPct, hue, store } from './util.ts';
 
@@ -82,6 +82,8 @@ export const statusOf = (metas: TermMeta[]): '' | 'running' | 'error' => {
 const SERVICES_PROJECT: Project = { id: SERVICES, name: 'Services', path: '', apps: [], branch: null, icon: null, envFiles: [], db: null };
 export const projectOf = (id: string | null | undefined) => id === SERVICES ? SERVICES_PROJECT : state.config.projects.find((p) => p.id === id);
 export const portOwner = (port: number | null | undefined) => (port && state.health[port]) || null;
+/** pid -1: the port is held by another user's process, which the server cannot identify or kill. */
+export const ownerLabel = (o: PortOwner) => o.pid > 0 ? `${o.name || 'pid'} ${o.pid}` : "another user's process";
 export const serviceTerm = (svc: Service) => termsOf((m) => m.serviceId === svc.id)[0];
 /** busy = its port is taken by a different program; running = started here; external = its port answers but Devdeck did not start it; error = crashed. */
 export const serviceState = (svc: Service): '' | 'running' | 'external' | 'busy' | 'error' => {

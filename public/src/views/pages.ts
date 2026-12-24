@@ -3,7 +3,7 @@ import type { Deployment, Project, Requirement } from '../../../types.ts';
 import { esc, fmtDur, fmtSize } from '../util.ts';
 import { api } from '../net.ts';
 import {
-  state, SERVICES, termsOf, termFor, statusOf, projectOf, portOwner, serviceTerm, serviceState, serviceUrl, visibleProjects,
+  state, SERVICES, termsOf, termFor, statusOf, projectOf, portOwner, ownerLabel, serviceTerm, serviceState, serviceUrl, visibleProjects,
   since, uptime, statChip, portLink, avatar, gitLine, emptyState, skeletonRows,
 } from '../state.ts';
 import { usageCharts, processTable, processRows, meterValue } from '../charts.ts';
@@ -112,7 +112,7 @@ function deploysBlock(p: Project): string {
   </section>`;
 }
 
-// One place for "what starts by itself": Windows login -> Devdeck -> services -> chosen script of each app.
+// One place for "what starts by itself": sign-in -> Devdeck -> services -> chosen script of each app.
 function bootBlock(p: Project): string {
   const services = state.config.services;
   const uses = new Set(p.services || []);
@@ -120,7 +120,7 @@ function bootBlock(p: Project): string {
   const svcPlan = services.filter((s) => uses.has(s.id) || detectedDb(s.id)).map((s) => s.name);
   const appPlan = p.apps.filter((a) => a.autostart).map((a) => `${a.name}: ${a.autostart}${a.install && a.install !== 'ok' ? ' (installs first)' : ''}`);
   const plan = [...svcPlan, ...appPlan];
-  const win = state.me.autostart;
+  const auto = state.me.autostart;
   return `<section class="app-block boot">
     <div class="app-top">
       <i class="ph ph-power ${p.bootStart ? 'good' : 'muted'}"></i><h3>Auto-start</h3>
@@ -136,8 +136,8 @@ function bootBlock(p: Project): string {
         : `<label class="check" title="Started first (if it isn't running) and waited for"><input type="checkbox" data-proj-service="${esc(svc.id)}" ${uses.has(svc.id) ? 'checked' : ''}> ${esc(svc.name)}</label>`).join('')}` : ''}
     </div>
     <p class="muted small boot-note">${plan.length ? `Order: ${plan.map(esc).join(' → ')}.` : 'Pick a script above to start something.'}
-      ${win === null ? 'Devdeck itself starts at login only from the host PC\'s settings.'
-        : win ? 'Devdeck starts when you sign in to Windows, so this runs after every restart.'
+      ${auto === null ? 'Devdeck itself starts at login only from the host PC\'s settings.'
+        : auto ? 'Devdeck starts when you sign in, so this runs after every restart.'
         : 'Devdeck does not start at login yet: <button class="link-btn" data-act="autostart-toggle">turn it on</button>.'}</p>
   </section>`;
 }
@@ -187,8 +187,8 @@ function infoStrip(p: Project): string {
 function conflictNote(m: ReturnType<typeof termsOf>[number] | undefined): string {
   if (!m?.conflict || m.status === 'running') return '';
   const owner = portOwner(m.conflict);
-  return `<span class="conflict" title="Port ${m.conflict} is busy">:${m.conflict} busy${owner ? ` (${esc(owner.name || 'pid')} ${owner.pid})` : ''}
-    ${owner ? `<button class="btn sm btn-danger" data-act="free-port" data-pid-kill="${owner.pid}" data-tid="${m.id}">Kill it and retry</button>` : ''}</span>`;
+  return `<span class="conflict" title="Port ${m.conflict} is busy">:${m.conflict} busy${owner ? ` (${esc(ownerLabel(owner))})` : ''}
+    ${owner && owner.pid > 0 ? `<button class="btn sm btn-danger" data-act="free-port" data-pid-kill="${owner.pid}" data-tid="${m.id}">Kill it and retry</button>` : ''}</span>`;
 }
 
 export function overviewPage(p: Project): string {
@@ -320,8 +320,8 @@ export function servicesPage(): string {
         <span class="dot ${st}"></span><h3>${esc(svc.name)}</h3>
         <div class="tags">
           <span class="tag ${st === 'running' || st === 'external' ? 'ok' : ''}">${label}${st === 'running' ? ` · ${uptime(m)}` : st === 'external' && owner && owner.startedAt ? ` · ${since(owner.startedAt)}` : ''}</span>
-          ${owner ? `<span class="tag" title="Process listening on :${svc.port}">${esc(owner.name || 'pid')} ${owner.pid}</span>` : ''}
-          ${m?.status === 'running' ? statChip(`t${m.id}`) : owner ? statChip(`p${svc.port}`) : ''}
+          ${owner ? `<span class="tag" title="Process listening on :${svc.port}">${esc(ownerLabel(owner))}</span>` : ''}
+          ${m?.status === 'running' ? statChip(`t${m.id}`) : owner && owner.pid > 0 ? statChip(`p${svc.port}`) : ''}
           ${svc.port ? `<span class="tag ${owner ? 'ok' : ''}">:${svc.port} ${owner ? 'listening' : 'closed'}</span>` : ''}
           ${m?.status === 'exited' && m.endedAt ? `<span class="tag">stopped ${fmtDur(Date.now() - m.endedAt)} ago</span>` : ''}
         </div>

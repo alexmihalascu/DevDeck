@@ -1,11 +1,108 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import childProcess from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
+import type { TestContext } from 'node:test';
 import pty from '@lydell/node-pty';
-import { config } from '../core.ts';
-import { handle, handlers, openWt, startService, terms } from '../processes.ts';
-import type { ClientMsg, Service } from '../types.ts';
+import type { ClientMsg, Project, Service } from '../types.ts';
+
+// core.ts reads the data folder on import, and an install exit saves the config: keep it away from the real one.
+process.env.DEVDECK_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-proc-'));
+after(() => fs.rmSync(process.env.DEVDECK_DATA_DIR!, { recursive: true, force: true }));
+const { clients, config } = await import('../core.ts');
+const processes = await import('../processes.ts'); // docker and health are reassigned: read them through the module
+const { DOCKER, handle, handlers, openWt, refreshDocker, restartService, startService, terms } = processes;
+
+/** Fake ptys and programs: nothing real is spawned or signalled (pid 1 is refused by killTree). */
+function fakes(t: TestContext, reply: (file: string, args: string[]) => [Error | null, string, string?] = () => [null, '']) {
+  const original = { services: config.services, projects: config.projects };
+  const spawns: string[][] = [];
+  const execs: string[][] = [];
+  const exits: ((event: { exitCode: number }) => void)[] = [];
+  t.mock.method(childProcess, 'execFile', (file: string, args: string[], ...rest: unknown[]) => {
+    execs.push([file, ...args]);
+    const cb = rest.at(-1);
+    if (typeof cb === 'function') { const [e, so, se] = reply(file, args); queueMicrotask(() => cb(e, so, se || '')); }
+    return {};
+  });
+  syncBuiltinESMExports();
+  t.mock.method(pty, 'spawn', (_file: string, args: string[]) => {
+    spawns.push(args);
+    return { pid: 1, onData: () => {}, onExit: (cb: (event: { exitCode: number }) => void) => exits.push(cb), write: () => {}, resize: () => {} };
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-app-'));
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ scripts: { dev: 'x' }, dependencies: { dep: '1' } }));
+  t.after(() => {
+    for (const rec of terms.values()) clearTimeout(rec.forceKill);
+    terms.clear(); Object.assign(config, original); fs.rmSync(dir, { recursive: true, force: true });
+    t.mock.restoreAll(); syncBuiltinESMExports();
+  });
+  return { spawns, execs, exits, dir };
+}
+const svcOf = (patch: Partial<Service>): Service => ({ id: 'fixture', name: 'Fixture', cmd: 'svc-cmd', stopCmd: '', cwd: '', port: null, logs: [], url: '', autostart: false, ...patch });
+const projectOf = (dir: string, install: 'ok' | 'missing', services: string[] = []) =>
+  ({ id: 'p', name: 'P', path: dir, services, db: null, apps: [{ id: 'a', name: 'a', path: dir, pm: 'npm', autostart: 'dev', install }] }) as unknown as Project;
+
+test('stop all cancels a start that is still waiting for its services, but not a later one', async (t) => {
+  const { spawns, dir } = fakes(t);
+  config.services = [svcOf({})];
+  config.projects = [projectOf(dir, 'ok', ['fixture'])];
+  for (const msg of [{ t: 'startAll', projectId: 'p' }, { t: 'spawn', appId: 'a', script: 'dev' }] as ClientMsg[]) {
+    const pending = handle(msg);
+    await handle({ t: 'stopAll', projectId: 'p' });
+    await pending;
+    assert.equal(spawns.length, 0, msg.t);
+  }
+  await handle({ t: 'startAll', projectId: 'p' });
+  assert.equal(spawns.length, 2, 'service and script');
+});
+
+test('restarting an install does not run its follow-up until the new install finishes', async (t) => {
+  const { spawns, exits, dir } = fakes(t);
+  config.services = [];
+  config.projects = [projectOf(dir, 'missing')];
+  await handle({ t: 'startAll', projectId: 'p' });
+  const id = [...terms.keys()][0];
+  fs.mkdirSync(path.join(dir, 'node_modules', 'dep'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'node_modules', 'dep', 'package.json'), '{}');
+  await handle({ t: 'restart', id });
+  exits[0]({ exitCode: 1 });
+  assert.equal(spawns.length, 2, 'only the new install');
+  assert.equal(config.projects[0].apps[0].install, 'missing');
+  exits[1]({ exitCode: 0 });
+  assert.equal(config.projects[0].apps[0].install, 'ok');
+  assert.equal(spawns.length, 3, 'now the script');
+});
+
+test("a port held by another user's process: no process lookup, no kill, no restart", { skip: process.platform !== 'linux' }, async (t) => {
+  const { spawns, execs } = fakes(t, (file) => [null, file === 'ss' ? 'LISTEN 0 4096 0.0.0.0:5999 0.0.0.0:*' : '']);
+  config.services = [svcOf({ port: 5999, cmd: 'mysqld', stopCmd: 'stop-it' })];
+  await assert.rejects(restartService('fixture'), /unidentified/);
+  assert.deepEqual(processes.health[5999], { pid: -1, name: null, startedAt: null });
+  const errors: string[] = [];
+  await handle({ t: 'killPid', pid: -1 }, (e) => errors.push(e));
+  assert.equal(errors.length, 1);
+  assert.ok(execs.every(([file]) => file === 'ss'), JSON.stringify(execs));
+  assert.equal(spawns.length, 0);
+});
+
+test("a failed docker action rejects with docker's message and still refreshes the list", { skip: !DOCKER }, async (t) => {
+  const { execs } = fakes(t, (_f, args) => args[0] === 'ps'
+    ? [null, JSON.stringify({ ID: 'abc123', Names: 'db', State: 'exited' })]
+    : [new Error('exit 1'), '', 'port is already allocated\n']);
+  const client = { send: () => {}, bufferedAmount: 0 } as never;
+  clients.add(client);
+  t.after(() => clients.delete(client));
+  await refreshDocker();
+  assert.equal(processes.docker.containers[0]?.ID, 'abc123');
+  const errors: string[] = [];
+  await handle({ t: 'docker', action: 'start', id: 'abc123' }, (e) => errors.push(e));
+  assert.deepEqual(errors, ['port is already allocated']);
+  assert.equal(execs.filter((x) => x[1] === 'ps').length, 2);
+});
 
 test('malformed and inherited WebSocket commands cannot reach handlers or crash the server', async () => {
   for (const msg of [

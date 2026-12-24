@@ -33,10 +33,11 @@ export function addTerm(meta: TermMeta, buf: string) {
   term.loadAddon(fit);
   term.open(el.querySelector('.pane-body') as HTMLElement);
   term.attachCustomKeyEventHandler((e: KeyboardEvent) => {
-    if (e.type !== 'keydown' || !e.ctrlKey) return true;
+    if (e.type !== 'keydown') return true;
     const key = e.key.toLowerCase();
-    // Ctrl+K belongs to the command palette (main.ts), not the shell's kill-line.
-    if (key === 'k') return false;
+    // Ctrl+K / Cmd+K belongs to the command palette (main.ts), not the shell's kill-line.
+    if ((e.ctrlKey || e.metaKey) && key === 'k') return false;
+    if (!e.ctrlKey) return true;
     // Ctrl+C copies when text is selected, otherwise it is a real ^C. Ctrl+V is left to the browser's paste.
     if (key === 'c' && term.hasSelection()) { copyText(term.getSelection()).catch(() => {}).then(() => { term.clearSelection(); term.focus(); }); return false; }
     return key !== 'v';

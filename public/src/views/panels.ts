@@ -35,14 +35,14 @@ export function crashed(m: TermMeta) {
 }
 export async function toggleNotify() {
   // Browsers only allow system notifications on https or localhost; from another PC the in-page toast still works.
-  if (!state.notify && !window.isSecureContext) return toast('Windows notifications need localhost or https. Crash messages still pop up inside Devdeck.', true);
+  if (!state.notify && !window.isSecureContext) return toast('System notifications need localhost or https. Crash messages still pop up inside Devdeck.', true);
   if (!state.notify && 'Notification' in window && Notification.permission !== 'granted') {
     if (await Notification.requestPermission() !== 'granted') return toast('Notifications are blocked in the browser settings.', true);
   }
   state.notify = !state.notify;
   store.set('notify', state.notify);
   renderNotify();
-  toast(state.notify ? 'You get a Windows notification when something crashes.' : 'Crash notifications off.');
+  toast(state.notify ? 'You get a system notification when something crashes.' : 'Crash notifications off.');
 }
 /** The switch lives in Settings; redraw it there if Settings is open. */
 export function renderNotify() {
@@ -364,8 +364,8 @@ const SECTIONS: { id: SettingsSection; label: string; icon: string; group: strin
 ];
 /** Every searchable row. Titles and descriptions live here once; rows read them from here. */
 const ITEMS: { id: string; section: SettingsSection; title: string; desc: string; local?: boolean }[] = [
-  { id: 'theme', section: 'general', title: 'Theme', desc: 'Follow Windows, or stay light or dark.' },
-  { id: 'notify', section: 'general', title: 'Crash notifications', desc: 'A Windows notification when a script or service crashes while Devdeck is in the background.' },
+  { id: 'theme', section: 'general', title: 'Theme', desc: 'Follow your system, or stay light or dark.' },
+  { id: 'notify', section: 'general', title: 'Crash notifications', desc: 'A system notification when a script or service crashes while Devdeck is in the background.' },
   { id: 'autostart', section: 'general', title: 'Start Devdeck at login', desc: 'Runs in the background after you sign in, no window. Projects and services set to auto-start come up with it.', local: true },
   { id: 'resume', section: 'general', title: 'Restore what was running', desc: "After a restart, Devdeck brings back the scripts that were running and that you hadn't stopped, with the services they need. To start Devdeck before sign-in, run npm run boot-task once.", local: true },
   { id: 'remote-shell', section: 'general', title: 'Shells from other devices', desc: 'Lets devices signed in from other PCs open terminals, type into them, edit services and use phpMyAdmin. Off keeps this PC safe if an account is stolen.', local: true },

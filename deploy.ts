@@ -55,6 +55,7 @@ export function createDeploys(d: Deps) {
   });
   const get = (id: number) => { const r = db.prepare('SELECT * FROM deployments WHERE id = ?').get(id); return r ? row(r) : undefined; };
   const inFlight = new Set<string>();
+  const pending = new Set<string>(); // projects that got a webhook while their deploy was running
 
   const append = (id: number, text: string) => {
     db.prepare(`UPDATE deployments SET log = substr(log || ?, -${LOG_MAX}) WHERE id = ?`).run(`${text}\n`, id);
@@ -92,8 +93,13 @@ export function createDeploys(d: Deps) {
       else append(id, tail(await git.remote(dir, 'pull')));
       const to = await git.head(dir);
       db.prepare('UPDATE deployments SET to_commit = ? WHERE id = ?').run(to, id);
-      if (to && from !== to) { // from=null on an unborn repo: the first pull still needs install/build
-        for (const a of appsToInstall(p, await git.changedBetween(dir, from || '4b825dc642cb6eb9a060e54bf8d69288fbee4904', to))) {
+      // Deploys that failed since the last good one may have left new code unbuilt: compare from where the oldest of them started too.
+      const failed = db.prepare("SELECT from_commit FROM deployments WHERE project = ? AND status = 'failed' AND id < ? AND id > COALESCE((SELECT MAX(id) FROM deployments WHERE project = ? AND status = 'ok'), 0) ORDER BY id LIMIT 1").get(p.id, id, p.id);
+      const base = failed ? (failed.from_commit as string | null) : from;
+      if (to && (from !== to || base !== to)) { // from=null on an unborn repo: the first pull still needs install/build
+        // Both ranges: a rollback can land exactly on `base` and still has to rebuild.
+        const since = (c: string | null) => git.changedBetween(dir, c || '4b825dc642cb6eb9a060e54bf8d69288fbee4904', to);
+        for (const a of appsToInstall(p, [...await since(base), ...await since(from)])) {
           append(id, `Dependencies changed in ${a.name}: ${a.pm} install`);
           append(id, await runPm(a.path, a.pm));
         }
@@ -116,6 +122,8 @@ export function createDeploys(d: Deps) {
       inFlight.delete(p.id);
       try { d.changed(p.id); } catch {}
       if (done) { try { d.notify(done, p.name); } catch {} }
+      // Caught: an unhandled rejection would kill the server.
+      if (pending.delete(p.id)) start(p.id, 'webhook').catch((e) => console.error(`Queued deploy of ${p.name} failed to start: ${(e as Error).message}`));
     }
   }
 
@@ -123,12 +131,18 @@ export function createDeploys(d: Deps) {
   async function start(projectId: string, trigger: Deployment['trigger'], target?: string): Promise<Deployment> {
     const p = d.project(projectId);
     if (!p || !git.isRepo(p.path)) throw fail('Not a git repository');
-    if (inFlight.has(p.id)) throw fail('A deploy of this project is already running.', 409);
     if (trigger === 'rollback' && !target) throw fail('Nothing to roll back to.');
+    // Read before the check: from here to the INSERT nothing awaits, so inFlight always has its running row.
+    const from = await git.head(p.path);
+    if (inFlight.has(p.id)) {
+      if (trigger !== 'webhook') throw fail('A deploy of this project is already running.', 409);
+      pending.add(p.id); // a push must not get lost: deploy once more when this one ends
+      return row(db.prepare("SELECT * FROM deployments WHERE project = ? AND status = 'running' ORDER BY id DESC LIMIT 1").get(p.id)!);
+    }
     inFlight.add(p.id);
     try {
       const info = db.prepare("INSERT INTO deployments (project, trigger, from_commit, status, started) VALUES (?, ?, ?, 'running', ?)")
-        .run(p.id, trigger, await git.head(p.path), Date.now());
+        .run(p.id, trigger, from, Date.now());
       const id = Number(info.lastInsertRowid);
       d.changed(p.id);
       void execute(id, p, trigger, target);

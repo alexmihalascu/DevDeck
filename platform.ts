@@ -167,7 +167,9 @@ export function killTreeSync(pid: number) {
 }
 
 // ---------- listening ports ----------
-const into = (map: Record<string, number>, port: string, pid: number) => { map[port] ??= pid; };
+/** Listening, but owned by another user: ss shows no pid without root. Truthy on purpose: the port still counts as taken. */
+export const UNKNOWN_PID = -1;
+const into = (map: Record<string, number>, port: string, pid: number) => { if (map[port] === undefined || map[port] === UNKNOWN_PID) map[port] = pid; };
 /** `netstat -ano`: the foreign address of a listener is 0.0.0.0:0 or [::]:0; the state word is localized. */
 export function parseNetstat(text: string): Record<string, number> {
   const map: Record<string, number> = {};
@@ -187,12 +189,12 @@ export function parseLsof(text: string): Record<string, number> {
   }
   return map;
 }
-/** `ss -ltnp`: "LISTEN 0 511 0.0.0.0:3000 0.0.0.0:* users:(("node",pid=1234,fd=19))". Sockets of other users carry no pid and are skipped. */
+/** `ss -ltnp`: "LISTEN 0 511 0.0.0.0:3000 0.0.0.0:* users:(("node",pid=1234,fd=19))". Sockets of other users carry no pid: UNKNOWN_PID. */
 export function parseSs(text: string): Record<string, number> {
   const map: Record<string, number> = {};
   for (const line of text.split('\n')) {
-    const m = line.match(/^LISTEN\s+\d+\s+\d+\s+\S+:(\d+)\s+\S+\s+.*?pid=(\d+)/);
-    if (m) into(map, m[1], Number(m[2]));
+    const m = line.match(/^LISTEN\s+\d+\s+\d+\s+\S+:(\d+)\s+\S+(?:.*?pid=(\d+))?/);
+    if (m) into(map, m[1], Number(m[2] ?? UNKNOWN_PID));
   }
   return map;
 }

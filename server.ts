@@ -208,7 +208,8 @@ const deploys = createDeploys({
   file: path.join(DATA, 'devdeck.db'),
   project: (id) => config.projects.find((p) => p.id === id),
   backup: async (name) => config.backup?.beforePull === false ? 'off in settings' : (await db.backup(name, '-pre-pull')).file,
-  restart: restartProject,
+  // The new code may bring other scripts, apps or dependencies: rescan first.
+  restart: (id) => { rescan(); broadcast({ t: 'config' }); return restartProject(id); },
   notify: notifyDeploy,
   changed: (projectId) => broadcast({ t: 'deploy', projectId }),
   buildScript: (id) => config.deploy?.build?.[id],
@@ -250,7 +251,7 @@ const repoOf = (projectId: unknown) => {
 let gitSummary: Record<string, GitSummary> = {};
 let gitBusy = false;
 async function refreshGit() {
-  if (gitBusy) return;
+  if (gitBusy || !clients.size) return; // nobody is watching: no git processes
   gitBusy = true;
   try {
     const next: Record<string, GitSummary> = {};
@@ -519,6 +520,7 @@ const api: Record<string, Route> = {
       catch (e) { note = `DB backup skipped (${(e as Error).message}); pull continues without it\n`; }
     }
     const out = note + await git.remote(repoOf(projectId), str(action));
+    if (action === 'pull') { rescan(); broadcast({ t: 'config' }); } // package.json may have changed
     refreshGit();
     return { output: out };
   },
@@ -694,7 +696,7 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
     if ('error' in r) { audit.record(str(body.user) || '?', ip, `${key} failed`, r.error); return send(res, r.status, { error: r.error }); }
     if ('mfa' in r) return send(res, 200, { mfa: true, ticket: r.ticket });
     res.setHeader('set-cookie', auth.cookie(r.token, undefined, isSecure(req)));
-    if (pathname === '/api/login') audit.record(str(body.user), ip, key);
+    audit.record(auth.session({ headers: { cookie: `dd_session=${r.token}` } })!.user, ip, key);
     return send(res, 200, { ok: true });
   }
   if (!session) {
@@ -737,7 +739,8 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
   }
 }
 
-const handler = (req: IncomingMessage, res: ServerResponse) => { onRequest(req, res).catch((e) => { if (!res.headersSent) send(res, (e as HttpError).status || 500, { error: (e as Error).message }); }); };
+// URIError: the client sent malformed percent-encoding.
+const handler = (req: IncomingMessage, res: ServerResponse) => { onRequest(req, res).catch((e) => { if (!res.headersSent) send(res, (e as HttpError).status || (e instanceof URIError ? 400 : 500), { error: (e as Error).message }); }); };
 const server = tls ? https.createServer(tls, handler) : http.createServer(handler);
 
 const socketSessions = new Map<WebSocket, IncomingMessage>();
@@ -761,6 +764,7 @@ wss.on('connection', (ws, req) => {
   socketSessions.set(ws, req);
   ws.send(JSON.stringify({ t: 'init', health, git: gitSummary, docker, stats, machine, terms: [...terms.values()].map((r) => ({ ...meta(r), buf: r.buf })) }));
   refreshDocker().catch(() => {});
+  refreshGit(); // skipped while nobody watched
   ws.on('message', (raw) => {
     if (!auth.session(req)) { disconnectRevokedSessions(); return; }
     let msg: ClientMsg;
@@ -800,7 +804,6 @@ if (process.env.DEVDECK_AUTOSTART !== '0') listeningPids().then((pids) => {
   for (const p of config.projects) if (p.bootStart) startAll(p.id).catch((e) => console.error(`bootStart ${p.name}:`, e));
   return config.resumeRunning && config.resume?.length ? resumeScripts(config.resume) : undefined;
 }).catch((e) => console.error('autostart:', e)).finally(() => { resumeStarted = true; });
-refreshGit();
 refreshDocker();
 
 server.on('error', (e: NodeJS.ErrnoException) => {

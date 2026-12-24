@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   autostartEntry, detectStack, exeCandidates, launcherScript, linuxTerminalArgs, macTerminalScript, parseDuration, parseLsof, parseNetstat,
-  parsePsInfo, parsePsTable, parseSs, parseWinTable, pickShell, quoteArg, shellSpec, wtArgs,
+  parsePsInfo, parsePsTable, parseSs, parseWinTable, pickShell, quoteArg, shellSpec, wtArgs, UNKNOWN_PID,
 } from '../platform.ts';
 
 const ctx = { node: '/usr/local/bin/node', root: '/home/me/devdeck', data: '/home/me/devdeck/data', port: 4321 };
@@ -41,7 +41,13 @@ test('listening-port parsers: netstat, lsof, ss', () => {
     'LISTEN  0       511            0.0.0.0:3000        0.0.0.0:*      users:(("node",pid=1234,fd=19))',
     'LISTEN  0       128               [::]:22             [::]:*',
     'LISTEN  0       4096     127.0.0.53%lo:53          0.0.0.0:*      users:(("systemd-resolve",pid=800,fd=14),("x",pid=801,fd=3))',
-  ].join('\n')), { 3000: 1234, 53: 800 });
+  ].join('\n')), { 3000: 1234, 22: UNKNOWN_PID, 53: 800 });
+  // Another user's socket has no users:(...) part; a known pid for the same port wins in either order.
+  const other = (addr: string) => `LISTEN 0      4096   ${addr}       0.0.0.0:*`;
+  const mine = (addr: string) => `${other(addr)}    users:(("node",pid=7,fd=1))`;
+  assert.deepEqual(parseSs([other('0.0.0.0:5433'), other('127.0.0.53%lo:53'), other('*:3389'),
+    other('0.0.0.0:80'), mine('[::]:80'), mine('0.0.0.0:81'), other('[::]:81')].join('\n')),
+  { 5433: UNKNOWN_PID, 53: UNKNOWN_PID, 3389: UNKNOWN_PID, 80: 7, 81: 7 });
 });
 
 test('process parsers: ps table, ps info, durations, Windows table', () => {

@@ -5,6 +5,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { WebSocket } from 'ws';
 import { startTestServer } from './helpers/server.ts';
+import { totp } from '../auth.ts';
 
 let server: Awaited<ReturnType<typeof startTestServer>>;
 let cookie = '';
@@ -266,4 +267,24 @@ test('forwarding headers are treated as remote; remote WebSocket service/shell a
   ws.send(JSON.stringify({ t: 'spawn', appId: 'x' }));
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.ok(errors.length >= 2 && errors.every((e) => /Remote shell access is off/.test(e)), JSON.stringify(errors));
+});
+
+test('malformed percent-encoding in a path is a client error', async () => {
+  assert.equal((await request('/vendor/%E0%A4%A')).status, 400);
+  assert.equal((await request('/hooks/deploy/%E0%A4%A', 'POST', {})).status, 400);
+});
+
+test('a sign-in completed with a two-factor code is written to the audit log', async () => {
+  const { secret } = await (await request('/api/users/mfa/start', 'POST', {})).json();
+  assert.equal((await request('/api/users/mfa/confirm', 'POST', { code: totp(secret, Date.now() - 30_000) })).status, 200);
+  const { ticket } = await (await request('/api/login', 'POST', { user: 'reviewer', password: 'another-password' })).json();
+  const code = totp(secret);
+  const done = await request('/api/login/mfa', 'POST', { ticket, code });
+  assert.equal(done.status, 200);
+  cookie = done.headers.get('set-cookie')!.split(';')[0];
+  const { items } = await (await request('/api/audit')).json();
+  const entry = items.find((x: { action: string }) => x.action === 'POST /api/login/mfa');
+  assert.equal(entry?.user, 'reviewer');
+  const log = JSON.stringify(items);
+  assert.ok(!log.includes(ticket) && !log.includes(cookie.split('=')[1]) && !items.some((x: { detail: string }) => x.detail.includes(code)));
 });

@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -10,8 +10,16 @@ import type { Deployment, Project } from '../types.ts';
 
 const g = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' }).trim();
 
-function setup(build?: string) {
+// npm install would otherwise ask the registry for an audit: slow, and it needs a network.
+Object.assign(process.env, { npm_config_audit: 'false', npm_config_fund: 'false', npm_config_update_notifier: 'false' });
+
+const roots: string[] = [];
+// Best effort: Windows keeps the open SQLite file locked until the process ends.
+after(() => { for (const r of roots) try { fs.rmSync(r, { recursive: true, force: true, maxRetries: 3 }); } catch {} });
+
+function setup(build?: string, restart = async () => 'Restarted.') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-deploy-'));
+  roots.push(root);
   const origin = path.join(root, 'origin.git'), live = path.join(root, 'live'), dev = path.join(root, 'dev');
   g(root, 'init', '--bare', '-b', 'main', origin);
   g(root, 'clone', origin, dev);
@@ -24,10 +32,10 @@ function setup(build?: string) {
   const secrets: Record<string, string> = {};
   const deploys = createDeploys({
     file: path.join(root, 'd.db'), project: (id) => (id === live ? project : undefined),
-    buildScript: () => build, backup: async () => 'x.sql', restart: async () => 'Restarted.', notify: (d) => ended.push(d), changed: () => {},
+    buildScript: () => build, backup: async () => 'x.sql', restart, notify: (d) => ended.push(d), changed: () => {},
     secrets: () => secrets, saveSecrets: () => {},
   });
-  const done = async (id: number) => { for (let i = 0; i < 100 && deploys.get(id)!.status === 'running'; i++) await new Promise((r) => setTimeout(r, 50)); return deploys.get(id)!; };
+  const done = async (id: number) => { for (let i = 0; i < 600 && deploys.get(id)!.status === 'running'; i++) await new Promise((r) => setTimeout(r, 50)); return deploys.get(id)!; };
   return { root, live, dev, deploys, ended, done };
 }
 
@@ -94,4 +102,63 @@ test('the build script runs after the code changed, not when nothing did; a fail
   const bad = await done((await deploys.start(live, 'manual')).id);
   assert.equal(bad.status, 'failed');
   assert.match(bad.log, /npm run build failed/);
+});
+
+test('after a failed build the next deploy retries it, until one succeeds', async () => {
+  const { live, dev, deploys, done } = setup('build');
+  const deploy = async () => done((await deploys.start(live, 'manual')).id);
+  const good = g(live, 'rev-parse', 'HEAD');
+  // The build passes only once ok.flag exists, so it can be fixed without a new commit.
+  fs.writeFileSync(path.join(dev, 'package.json'), JSON.stringify({ name: 'x', version: '1.0.0', scripts: { build: "node -e \"process.exit(require('fs').existsSync('ok.flag') ? 0 : 3)\"" } }));
+  g(dev, 'commit', '-am', 'needs flag'); g(dev, 'push', 'origin', 'HEAD:main');
+  for (let i = 0; i < 2; i++) {
+    const bad = await deploy();
+    assert.equal(bad.status, 'failed', bad.log);
+    assert.match(bad.log, /npm run build failed/);
+  }
+  // Rolling back to the last good commit must still install and build, although it equals the retry baseline.
+  g(live, 'clean', '-fdq'); // the package-lock.json npm just wrote would block the rollback
+  const [, first] = deploys.list(live);
+  assert.equal(first.from, good);
+  const back = await done((await deploys.rollback(first.id)).id);
+  assert.match(back.log, /Build app: npm run build/);
+  assert.match(back.log, /Dependencies changed in app/);
+  assert.equal(back.status, 'ok', back.log);
+
+  assert.equal((await deploy()).status, 'failed');
+  fs.writeFileSync(path.join(live, 'ok.flag'), '');
+  const fixed = await deploy();
+  assert.equal(fixed.status, 'ok', fixed.log);
+  assert.match(fixed.log, /Build app: npm run build/);
+  assert.match((await deploy()).log, /Already up to date/);
+});
+
+test('a failed pull does not force a rebuild on the next deploy', async () => {
+  const { root, live, deploys, done } = setup('build');
+  const deploy = async () => done((await deploys.start(live, 'manual')).id);
+  fs.renameSync(path.join(root, 'origin.git'), path.join(root, 'away.git'));
+  assert.equal((await deploy()).status, 'failed');
+  fs.renameSync(path.join(root, 'away.git'), path.join(root, 'origin.git'));
+  const next = await deploy();
+  assert.equal(next.status, 'ok', next.log);
+  assert.match(next.log, /Already up to date/);
+  assert.doesNotMatch(next.log, /Build app/);
+});
+
+test('webhooks during a running deploy collapse into exactly one follow-up deploy', async () => {
+  let release = () => {};
+  const gate = new Promise<void>((r) => { release = r; });
+  const { live, deploys, done } = setup(undefined, async () => { await gate; return 'Restarted.'; });
+  const running = await deploys.start(live, 'manual');
+  assert.equal((await deploys.start(live, 'webhook')).id, running.id);
+  assert.equal((await deploys.start(live, 'webhook')).id, running.id);
+  await assert.rejects(deploys.start(live, 'manual'), /already running/);
+  release();
+  await done(running.id);
+  for (let i = 0; i < 100 && deploys.list(live).length < 2; i++) await new Promise((r) => setTimeout(r, 50));
+  const [next] = deploys.list(live);
+  assert.equal(next.trigger, 'webhook');
+  assert.equal((await done(next.id)).status, 'ok');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(deploys.list(live).length, 2);
 });

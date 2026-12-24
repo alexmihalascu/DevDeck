@@ -6,7 +6,7 @@ import type { TermView } from '../public/src/state.ts';
 // state.ts registers handlers on `window` and `document` when imported; give Node stand-ins before loading it.
 (globalThis as { window?: unknown }).window ??= {};
 (globalThis as { document?: unknown }).document ??= { addEventListener() {} };
-const { state, persist, visibleProjects, toggleFavorite, statusOf, serviceState, serviceUrl } = await import('../public/src/state.ts');
+const { state, persist, visibleProjects, toggleFavorite, statusOf, serviceState, serviceUrl, ownerLabel } = await import('../public/src/state.ts');
 
 const project = (id: string, hidden = false): Project => ({
   id, name: id, path: id, apps: [], hidden, branch: null, icon: null, envFiles: [], db: null,
@@ -109,4 +109,10 @@ test('service addresses resolve to the host PC from a LAN client', () => {
   assert.equal(serviceUrl({ ...service, url: 'https://example.com/tool' }, base), 'https://example.com/tool');
   assert.equal(serviceUrl({ ...service, url: 'javascript:alert(1)' }, base), null);
   assert.equal(serviceUrl(service, base), null);
+});
+
+test("a port owner without a pid is named as another user's process", () => {
+  assert.equal(ownerLabel({ pid: 42, name: 'node', startedAt: null }), 'node 42');
+  assert.equal(ownerLabel({ pid: 42, name: null, startedAt: null }), 'pid 42');
+  assert.equal(ownerLabel({ pid: -1, name: null, startedAt: null }), "another user's process");
 });

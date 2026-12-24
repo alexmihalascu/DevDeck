@@ -35,16 +35,20 @@ test('with "tls" in config.json the server speaks HTTPS: trusted cert, Secure co
   fs.writeFileSync(key, made.key);
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ tls: { cert, key } }));
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'server.ts'], {
-    cwd: root, windowsHide: true, stdio: 'ignore',
+    cwd: root, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'],
     env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), DEVDECK_DATA_DIR: dir, DEVDECK_AUTOSTART: '0' },
   });
+  // Registered now: a child that dies early has already emitted 'exit' by the time we clean up.
+  const exited = new Promise((r) => child.once('exit', r));
+  let err = '';
+  child.stderr.on('data', (d) => { err += d; });
   try {
     const ca = fs.readFileSync(cert);
     let up = false;
-    for (let i = 0; i < 100 && !up; i++) {
+    for (let i = 0; i < 100 && !up && child.exitCode === null; i++) {
       try { up = (await call(https, port, '/api/setup-state', { ca })).status === 200; } catch { await delay(100); }
     }
-    assert.ok(up, 'HTTPS server did not start');
+    assert.ok(up, `HTTPS server did not start: ${err}`);
     // Plain HTTP to the same port is not served.
     await assert.rejects(call(http, port, '/api/setup-state'));
     const origin = `https://127.0.0.1:${port}`;
@@ -60,7 +64,7 @@ test('with "tls" in config.json the server speaks HTTPS: trusted cert, Secure co
     assert.ok(me.urls.every((u: string) => u.startsWith('https://')));
   } finally {
     child.kill();
-    await new Promise((r) => child.once('exit', r));
+    await exited;
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });

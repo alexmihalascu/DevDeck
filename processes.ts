@@ -98,7 +98,8 @@ function startPty(rec: Term) {
       try { if (rec.serviceId) startService(rec.serviceId); else startPty(rec); }
       catch (e) { broadcast({ t: 'error', message: (e as Error).message }); }
     }
-    if (rec.install) {
+    // A restarted install is running again: its follow-up waits for that run to finish.
+    if (rec.install && !rec.pty) {
       try {
         const { app } = findApp(rec.appId);
         if (app) { app.install = installState(app.path); save(); broadcast({ t: 'config' }); }
@@ -220,22 +221,29 @@ export function neededServices(p: Project): { id: string; auto: boolean }[] {
   return out;
 }
 
-/** Bring up what the project needs before its scripts run. Anything already listening (even started outside Devdeck) is left alone. */
-async function ensureServices(p: Project, allowStart = true) {
+// Bumped by "Stop all": a start that was still waiting for services must not launch anything afterwards.
+const stops = new Map<string, number>();
+
+/** Bring up what the project needs before its scripts run. Anything already listening (even started outside Devdeck) is left alone. False: "Stop all" came meanwhile. */
+async function ensureServices(p: Project, allowStart = true): Promise<boolean> {
+  const before = stops.get(p.id);
+  const stopped = () => stops.get(p.id) !== before;
   const deps = neededServices(p).map(({ id }) => config.services.find((s) => s.id === id)).filter((s) => !!s);
   if (deps.length && allowStart) {
     await checkHealth();
+    if (stopped()) return false;
     const up = (port: number | null) => { const o = port && health[port]; return !!o && !o.foreign; };
     const pending = deps.filter((s) => !up(s.port));
     for (const s of pending) startService(s.id);
     // Wait (max 30 s) until every dependency with a port answers, so the backend doesn't boot into "connection refused".
-    for (let i = 0; i < 60 && pending.some((s) => s.port); i++) {
+    for (let i = 0; i < 60 && !stopped() && pending.some((s) => s.port); i++) {
       await checkHealth();
       if (pending.every((s) => !s.port || up(s.port))) break;
       await new Promise((r) => setTimeout(r, 500));
     }
     if (pending.length) await checkHealth(); // show the dependencies as up right away, not on the next 3 s tick
   }
+  return !stopped();
 }
 
 /** Scripts running right now that nobody stopped: what "resume after restart" brings back. */
@@ -247,14 +255,18 @@ export function runningScripts(): { appId: string; script: string }[] {
 
 export async function resumeScripts(list: { appId: string; script: string }[]) {
   const projects = new Set(list.map((x) => findApp(x.appId).project).filter((p) => !!p));
+  const before = new Map(stops);
   for (const p of projects) await ensureServices(p);
-  for (const { appId, script } of list) try { spawnTerm(appId, script); } catch (e) { console.error(`resume ${script}:`, e); }
+  for (const { appId, script } of list) try {
+    const id = findApp(appId).project?.id ?? '';
+    if (stops.get(id) === before.get(id)) spawnTerm(appId, script);
+  } catch (e) { console.error(`resume ${script}:`, e); }
 }
 
 export async function startAll(projectId: string) {
   const p = config.projects.find((x) => x.id === projectId);
   if (!p) return;
-  await ensureServices(p);
+  if (!await ensureServices(p)) return;
   for (const a of p.apps) {
     if (!a.autostart) continue;
     // Missing dependencies would just crash the script: install first, then start it.
@@ -282,7 +294,7 @@ export const handlers: { [K in ClientMsg['t']]: Handler<K> } = {
   // A script (not a plain shell) first gets the services its project needs.
   spawn: async ({ appId, script }, opts?: HandleOpts) => {
     const { project } = findApp(appId);
-    if (script && project) await ensureServices(project, opts?.allowServices !== false);
+    if (script && project && !await ensureServices(project, opts?.allowServices !== false)) return;
     spawnTerm(appId, script || null);
   },
   restart: async ({ id }, opts?: HandleOpts) => {
@@ -291,7 +303,8 @@ export const handlers: { [K in ClientMsg['t']]: Handler<K> } = {
     if (r.serviceId) return restartService(r.serviceId);
     if (r.pty) { r.restart = true; killTree(r); return; }
     const p = r.script && config.projects.find((x) => x.id === r.projectId);
-    if (p) await ensureServices(p, opts?.allowServices !== false);
+    if (p && !await ensureServices(p, opts?.allowServices !== false)) return;
+    if (terms.get(id) !== r || r.pty) return; // closed, or started by another click, while waiting
     startPty(r);
   },
   input: ({ id, data }) => terms.get(id)?.pty?.write(data),
@@ -309,7 +322,10 @@ export const handlers: { [K in ClientMsg['t']]: Handler<K> } = {
     if (r.pty) { r.closing = true; killTree(r); } else { terms.delete(id); broadcast({ t: 'closed', id }); }
   },
   startAll: ({ projectId }) => startAll(projectId),
-  stopAll: ({ projectId }) => { for (const r of terms.values()) if (r.projectId === projectId) { r.restart = false; r.then = undefined; killTree(r); } },
+  stopAll: ({ projectId }) => {
+    stops.set(projectId, (stops.get(projectId) || 0) + 1);
+    for (const r of terms.values()) if (r.projectId === projectId) { r.restart = false; r.then = undefined; killTree(r); }
+  },
   startService: ({ serviceId }) => startService(serviceId),
   restartService: ({ serviceId }) => restartService(serviceId),
   stopService: ({ serviceId }) => {
@@ -376,7 +392,8 @@ async function checkHealthNow() {
   // PIDs get reused; forget processes that stopped listening so a new owner gets a fresh start time.
   const live = new Set(Object.values(pids));
   for (const pid of procCache.keys()) if (!live.has(pid)) procCache.delete(pid);
-  await procInfo([...new Set([...ports].map((p) => pids[p]).filter(Boolean))]);
+  // Another user's port has pid -1, which ps would reject along with the whole list.
+  await procInfo([...new Set([...ports].map((p) => pids[p]).filter((pid) => pid > 0))]);
   const next: Health = {};
   for (const p of ports) {
     const pid = pids[p];
@@ -449,7 +466,7 @@ async function refreshStatsNow() {
   for (const r of terms.values()) if (r.pty) roots[`t${r.id}`] = r.pty.pid;
   for (const [port, h] of Object.entries(health)) {
     // A service Devdeck started is already counted through its terminal.
-    if (h && !Object.values(roots).includes(h.pid)) roots[`p${port}`] = h.pid;
+    if (h && h.pid > 0 && !Object.values(roots).includes(h.pid)) roots[`p${port}`] = h.pid;
   }
   const next: Stats = {};
   if (Object.keys(roots).length) {
@@ -502,7 +519,10 @@ export async function refreshDocker() {
 }
 function dockerAction(action: string, id: string) {
   if (!DOCKER || !['start', 'stop', 'restart'].includes(action) || !docker.containers.some((c) => c.ID === id)) return;
-  execFile(DOCKER, [action, id], { windowsHide: true }, () => refreshDocker());
+  return new Promise<void>((resolve, reject) => execFile(DOCKER, [action, id], { windowsHide: true }, (e, _out, stderr) => {
+    refreshDocker();
+    if (e) reject(new Error(String(stderr).trim() || e.message)); else resolve();
+  }));
 }
 export function dockerLogs(id: string) {
   if (!DOCKER || !docker.containers.some((c) => c.ID === id)) return null;

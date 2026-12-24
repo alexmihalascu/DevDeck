@@ -168,3 +168,12 @@ test('clone rejects a bad address and clones a repository into a new folder', as
   await clone(dir, path.join(parent, 'copy'), { local: true });
   assert.ok(fs.existsSync(path.join(parent, 'copy', '.git')));
 });
+
+test('a git that exits before reading all of stdin rejects with its own error instead of crashing', async (t) => {
+  const { dir, write } = repository(t);
+  // More pathspec bytes than a pipe buffer holds, so the write is still pending when git gives up.
+  const names = Array.from({ length: 1000 }, (_, i) => `${'n'.repeat(180)}-${i}.txt`);
+  for (const name of names) write(name, '');
+  write('.git/index.lock', '');
+  await assert.rejects(commit(dir, 'Locked index', names), /index\.lock/);
+});

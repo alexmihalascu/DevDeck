@@ -35,6 +35,8 @@ const gitInput = (cwd: string, args: string[], input: string) => new Promise<str
   p.stderr.on('data', (d: Buffer) => { err += d; });
   p.on('error', reject);
   p.on('close', (code) => code === 0 ? resolve(out) : reject(fail((err || `git exited with ${code}`).trim())));
+  // git may exit before reading everything (index.lock): an unhandled EPIPE would kill the server, 'close' reports git's own error.
+  p.stdin.on('error', () => {});
   p.stdin.end(input);
 });
 
@@ -62,7 +64,8 @@ export function parseStatus(out: string): GitStatus {
   };
 }
 
-export const status = async (dir: string) => parseStatus(await git(dir, ['status', '--porcelain=v1', '-b', '-z', '-uall']));
+// Polled in the background: never take the optional index lock, the user's own git commands would fail on it.
+export const status = async (dir: string) => parseStatus(await git(dir, ['--no-optional-locks', 'status', '--porcelain=v1', '-b', '-z', '-uall']));
 
 const SEP = '\x1f', END = '\x1e';
 export async function log(dir: string, n = 60): Promise<GitCommit[]> {

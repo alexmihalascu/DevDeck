@@ -417,7 +417,7 @@ document.addEventListener('change', async (e) => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); }
   if (e.key === 'Escape') document.body.classList.remove('nav-open');
   // "/" jumps to the settings search.
   if (e.key === '/' && $<HTMLDialogElement>('#settings').open && !(e.target as HTMLElement).matches('input, textarea')) { e.preventDefault(); $('#settings-search').focus(); }
