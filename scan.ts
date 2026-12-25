@@ -73,7 +73,10 @@ export function dbName(files: string[]): string | null {
       if (m) return m[1];
       continue;
     }
-    const v = (k: string) => text.match(new RegExp(`^\\s*${k}\\s*=\\s*["']?([^"'\\r\\n#]+)`, 'm'))?.[1]?.trim();
+    // [ \t] only: \s would run over the line break and read the next line as the value of an empty key.
+    const v = (k: string) => text.match(new RegExp(`^[ \\t]*${k}[ \\t]*=[ \\t]*["']?([^"'\\r\\n#]+)`, 'm'))?.[1]?.trim();
+    const connection = v('DB_CONNECTION');
+    if (connection && !/^(mysql|mariadb)$/i.test(connection)) return null; // sqlite, pgsql...: nothing for MySQL to serve
     const name = v('DB_DATABASE') || v('DB_NAME') || v('MYSQL_DATABASE') || v('DATABASE_URL')?.match(/^(?:mysql|mariadb)[^:]*:\/\/[^/]+\/([^?\s]+)/)?.[1];
     if (name) return name;
   }
@@ -193,40 +196,61 @@ export function scanAll({ roots = [], manual = [], excluded = [] }: { roots?: st
   return dirs.map(scanProject).filter((p) => p.apps.length);
 }
 
+// A package.json that is there but cannot be read or parsed (half-written, merge conflict, locked): not the same as deleted.
+const brokenPkg = (a: App) => {
+  if (a.kind === 'php') return false;
+  try { JSON.parse(fs.readFileSync(path.join(a.path, 'package.json'), 'utf8').replace(/^\uFEFF/, '')); return false; }
+  catch (e) { return !['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? ''); }
+};
+
 // Fresh scan wins for structure, old config wins for user choices (name, hidden, autostart, links).
-export function merge(oldProjects: Project[] = [], fresh: Project[], manual: string[] = []): Project[] {
+export function merge(oldProjects: Project[] = [], fresh: Project[], manual: string[] = [], roots: string[] = [], excluded: string[] = []): Project[] {
   const old = new Map(oldProjects.map((p) => [p.id, p]));
-  // A manual folder that is temporarily unreachable (unplugged drive, network share) keeps its settings, marked missing.
+  // A folder that is temporarily unreachable (unplugged drive, network share) or has an unparsable package.json
+  // keeps its settings, marked missing. "Remove" forgets it for good.
   const keys = new Set(manual.map((p) => pathKey(p)));
-  const gone = oldProjects.filter((o) => keys.has(pathKey(o.path)) && !fresh.some((p) => p.id === o.id) && !fs.existsSync(o.path))
-    .map((o) => ({ ...o, missing: true }));
+  const rootKeys = new Set(roots.map((p) => pathKey(p)));
+  const skip = new Set(excluded.map((p) => pathKey(p)));
+  const gone = oldProjects.filter((o) => {
+    const key = pathKey(o.path);
+    if (skip.has(key) || fresh.some((p) => p.id === o.id)) return false;
+    if (!keys.has(key) && !rootKeys.has(pathKey(path.dirname(o.path)))) return false;
+    return !fs.existsSync(o.path) || o.apps.some(brokenPkg);
+  }).map((o) => ({ ...o, missing: true }));
   return [...fresh, ...gone].map((p) => {
     const o = old.get(p.id);
     if (!o) return p;
     const oldApps = new Map(o.apps.map((a) => [a.id, a]));
     return {
       ...p, name: o.name, hidden: o.hidden, services: o.services, bootStart: o.bootStart, skippedReqs: o.skippedReqs,
-      apps: p.apps.map((a) => {
-        const oa = oldApps.get(a.id);
-        return oa && (oa.autostart === null || a.scripts.includes(oa.autostart)) ? { ...a, autostart: oa.autostart } : a;
-      }),
+      apps: [
+        ...p.apps.map((a) => {
+          const oa = oldApps.get(a.id);
+          return oa && (oa.autostart === null || a.scripts.includes(oa.autostart)) ? { ...a, autostart: oa.autostart } : a;
+        }),
+        ...o.apps.filter((a) => !p.apps.some((x) => x.id === a.id) && brokenPkg(a)),
+      ],
     };
   });
 }
 
 // A service is only "up" when the program on its port is the one its command starts (IIS or Skype on :80 are not Apache).
 const LAUNCHERS = new Set(['cmd', 'powershell', 'pwsh', 'node', 'npm', 'npx', 'python', 'python3', 'java', 'docker', 'wsl', 'wscript', 'sh', 'bash', 'zsh', 'fish', 'env', 'sudo']);
+// A wrapper script shows up under its interpreter's name (or whatever it execs), never its own.
+const SCRIPT_RE = /\.(sh|bash|zsh|fish|command|py|pyw|js|mjs|cjs|ts|rb|pl|php|cmd|bat|ps1|vbs)$/i;
 /** The program a command starts when it names one explicitly: "x.exe" anywhere, or an absolute path ("/opt/lampp/bin/mysqld"). Scripts and PATH lookups: null. */
 export function exeName(cmd: string): string | null {
   const exe = cmd.match(/([\w.-]+)\.exe\b/i)?.[1];
   if (exe) return exe.toLowerCase();
   const m = cmd.match(/^(?:&\s*)?(?:'([^']+)'|"([^"]+)"|(\S+))/);
   const first = m && (m[1] ?? m[2] ?? m[3]);
-  return first?.startsWith('/') ? path.posix.basename(first).toLowerCase() : null;
+  return first?.startsWith('/') && !SCRIPT_RE.test(first) ? path.posix.basename(first).toLowerCase() : null;
 }
+/** Is the process called `owner` the program `exe`? Linux cuts process names to 15 characters. */
+export const sameProgram = (exe: string, owner: string) => owner.toLowerCase() === (owner.length === 15 ? exe.slice(0, 15) : exe);
 export function isForeign(cmd: string, owner: string | null | undefined): boolean {
   const exe = exeName(cmd);
-  return !!(exe && owner && !LAUNCHERS.has(exe) && owner.toLowerCase() !== exe);
+  return !!(exe && owner && !LAUNCHERS.has(exe) && !sameProgram(exe, owner));
 }
 
 if (process.argv[1]?.endsWith('scan.ts') && process.argv.includes('--test')) {
@@ -237,6 +261,7 @@ if (process.argv[1]?.endsWith('scan.ts') && process.argv.includes('--test')) {
   assert.equal(isForeign('npm run dev', 'node'), false);
   assert.equal(isForeign('cmd.exe /c redis', 'redis-server'), false);
   assert.equal(exeName("'/opt/lampp/bin/mysqld' --standalone"), 'mysqld');
+  assert.equal(isForeign('/srv/start.sh --port 1', 'nginx'), false);
   assert.equal(isForeign("'/opt/lampp/bin/httpd' -DFOREGROUND", 'nginx'), true);
   assert.equal(isForeign("'/opt/lampp/bin/httpd' -DFOREGROUND", 'httpd'), false);
   assert.equal(isForeign('./start.sh', 'nginx'), false);

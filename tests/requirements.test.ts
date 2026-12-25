@@ -46,3 +46,9 @@ test('skipped requirements stay visible but count as unknown', async () => {
   assert.deepEqual([r.id, r.status, r.skipped, r.fix], ['db', 'unknown', true, undefined]);
   assert.equal(checkProject({ ...p, skippedReqs: [] }, { listening: {}, databases: ['other'], services: [], needed: [] })[0].status, 'fail');
 });
+
+test('a space after a comparison operator is part of the condition', () => {
+  assert.equal(nodeSatisfies('>= 18', '24.14.0'), true);
+  assert.equal(nodeSatisfies('>= 18 < 22', '24.14.0'), false);
+  assert.equal(nodeSatisfies('^ 24.1 || >=  30', '24.14.0'), true);
+});

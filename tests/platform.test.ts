@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { execFileSync } from 'node:child_process';
 import {
   autostartEntry, detectStack, exeCandidates, launcherScript, linuxTerminalArgs, macTerminalScript, parseDuration, parseLsof, parseNetstat,
-  parsePsInfo, parsePsTable, parseSs, parseWinTable, pickShell, quoteArg, shellSpec, wtArgs, UNKNOWN_PID,
+  dropStandalone, parsePsInfo, parsePsTable, parseSs, parseWinTable, pickShell, quoteArg, shellSpec, wtArgs, UNKNOWN_PID,
 } from '../platform.ts';
 
 const ctx = { node: '/usr/local/bin/node', root: '/home/me/devdeck', data: '/home/me/devdeck/data', port: 4321 };
@@ -113,7 +114,7 @@ test('stack detection: XAMPP layouts and a MySQL from the package manager', () =
   assert.equal(lampp.mysqlBin, '/opt/lampp/bin');
   assert.equal(lampp.htdocs, '/opt/lampp/htdocs');
   assert.deepEqual(lampp.services.map((s) => s.id), ['xampp-mysql', 'xampp-apache']);
-  assert.equal(lampp.services[0].cmd, "'/opt/lampp/bin/mysqld' --defaults-file='/opt/lampp/etc/my.cnf' --standalone");
+  assert.equal(lampp.services[0].cmd, "'/opt/lampp/bin/mysqld' --defaults-file='/opt/lampp/etc/my.cnf'");
   assert.equal(lampp.services[0].url, '/phpmyadmin/');
   assert.equal(lampp.services[0].logs[0], '/opt/lampp/var/mysql/box.err');
   const mac = detectStack(undefined, 'darwin', has('/Applications/XAMPP/xamppfiles/bin/mysqld'), () => null);
@@ -131,4 +132,28 @@ test('stack detection: XAMPP layouts and a MySQL from the package manager', () =
   assert.equal(pkg.services[0].stopCmd, "'/usr/bin/mysqladmin' -u root shutdown");
   assert.deepEqual(detectStack(undefined, 'linux', has(), () => null).services, []);
   assert.deepEqual(detectStack(undefined, 'win32', has()).services, []);
+});
+
+test('a saved XAMPP MySQL command loses --standalone everywhere but Windows', () => {
+  const saved = () => [{ id: 'xampp-mysql', cmd: "'/opt/lampp/bin/mysqld' --standalone --port=3307" }, { id: 'mine', cmd: 'x --standalone' }];
+  const linux = saved();
+  dropStandalone(linux, 'linux');
+  assert.deepEqual(linux.map((s) => s.cmd), ["'/opt/lampp/bin/mysqld' --port=3307", 'x --standalone']);
+  const win = saved();
+  dropStandalone(win, 'win32');
+  assert.deepEqual(win, saved());
+});
+
+test('launchers carry PORT, HOST and DEVDECK_DATA_DIR, escaped for their format', () => {
+  const env = { PORT: '5000', HOST: `o'neil "<&> $HOME`, DEVDECK_DATA_DIR: 'relative' };
+  const sh = launcherScript(ctx, false, 'linux', env);
+  if (process.platform !== 'win32') {
+    const exports = sh.split('\n').filter((l) => l.startsWith('export ')).join('\n');
+    assert.equal(execFileSync('/bin/sh', ['-c', `${exports}\nprintf '%s|%s|%s' "$PORT" "$HOST" "$DEVDECK_DATA_DIR"`], { encoding: 'utf8' }),
+      `5000|${env.HOST}|${ctx.data}`);
+  }
+  assert.ok(autostartEntry(ctx, 'linux', '/home/me', env).script!.content.includes("export PORT='5000'"));
+  assert.ok(autostartEntry(ctx, 'darwin', '/Users/me', env).content.includes(`<key>HOST</key><string>o'neil &quot;&lt;&amp;&gt; $HOME</string>`));
+  assert.ok(autostartEntry(ctx, 'win32', 'C:\\Users\\me', env).content.includes(`sh.Environment("PROCESS")("HOST") = "o'neil ""<&> $HOME"`));
+  assert.doesNotMatch(launcherScript(ctx, false, 'linux', {}), /export/);
 });

@@ -91,7 +91,7 @@
   <dialog id="service-dialog" aria-labelledby="service-title">
     <form id="service-form">
       <h2 id="service-title">Add service</h2>
-      <p class="muted">Any long-running command. It runs in PowerShell, so <span class="mono">&amp; 'C:\path\app.exe' --flag</span> works.</p>
+      <p class="muted">Any long-running command, run in this PC's shell, for example <span class="mono">npx http-server -p 8080</span>.</p>
       <input type="hidden" name="id">
       <div id="svc-template-row">
         <label for="svc-template">Start from a template <span class="muted">(needs Docker)</span></label>
@@ -101,18 +101,18 @@
       <label for="svc-name">Name</label>
       <input id="svc-name" name="name" class="field" placeholder="MySQL" required>
       <label for="svc-cmd">Start command</label>
-      <input id="svc-cmd" name="cmd" class="field mono" placeholder="&amp; 'C:\xampp\mysql\bin\mysqld.exe' --standalone" required spellcheck="false">
+      <input id="svc-cmd" name="cmd" class="field mono" placeholder="npx http-server -p 8080" required spellcheck="false">
       <label for="svc-stop">Stop command <span class="muted">(optional, graceful shutdown; otherwise the process is killed)</span></label>
-      <input id="svc-stop" name="stopCmd" class="field mono" placeholder="&amp; 'C:\xampp\mysql\bin\mysqladmin.exe' -u root shutdown" spellcheck="false">
+      <input id="svc-stop" name="stopCmd" class="field mono" placeholder="mysqladmin -u root shutdown" spellcheck="false">
       <div class="field-grid">
-        <div><label for="svc-cwd">Working folder</label><input id="svc-cwd" name="cwd" class="field mono" placeholder="C:\xampp\mysql" spellcheck="false"></div>
+        <div><label for="svc-cwd">Working folder</label><input id="svc-cwd" name="cwd" class="field mono" placeholder="Folder the command starts in" spellcheck="false"></div>
         <div><label for="svc-port">Port</label><input id="svc-port" name="port" class="field mono" inputmode="numeric" placeholder="3306"></div>
       </div>
       <label for="svc-url">URL to open <span class="muted">(optional)</span></label>
       <input id="svc-url" name="url" class="field mono" placeholder="http://localhost/phpmyadmin" spellcheck="false">
       <label class="check"><input type="checkbox" name="autostart"> Start when Devdeck starts</label>
       <label for="svc-logs">Log files <span class="muted">(one per line)</span></label>
-      <textarea id="svc-logs" name="logs" class="field mono" rows="3" placeholder="C:\xampp\mysql\data\mysql_error.log" spellcheck="false"></textarea>
+      <textarea id="svc-logs" name="logs" class="field mono" rows="3" placeholder="Full path of a log file" spellcheck="false"></textarea>
       <p class="form-error" id="service-error" role="alert"></p>
       <div class="dialog-actions">
         <button class="btn" type="button" data-act="close-service">Cancel</button>

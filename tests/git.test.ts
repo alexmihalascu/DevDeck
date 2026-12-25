@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { clone, cloneUrlOk, commit, diff, findExe, parseStatus, remote, repoDirName, status } from '../git.ts';
+import { clone, cloneUrlOk, commit, diff, findExe, parseStatus, remote, repoDirName, resetTo, status } from '../git.ts';
 
 const binary = findExe('git') || 'git';
 function repository(t: TestContext, initial = true) {
@@ -176,4 +176,21 @@ test('a git that exits before reading all of stdin rejects with its own error in
   for (const name of names) write(name, '');
   write('.git/index.lock', '');
   await assert.rejects(commit(dir, 'Locked index', names), /index\.lock/);
+});
+
+test('reset is refused without an upstream or with unpushed commits, so no commit is lost', async (t) => {
+  const { dir, run, write } = repository(t);
+  const first = run('rev-parse', 'HEAD');
+  write('selected.txt', 'second\n');
+  run('commit', '-qam', 'Second');
+  const head = run('rev-parse', 'HEAD');
+  await assert.rejects(resetTo(dir, first), /no upstream/);
+  run('branch', 'base', first);
+  run('branch', '-q', '--set-upstream-to', 'base');
+  await assert.rejects(resetTo(dir, first), /1 unpushed/);
+  assert.equal(run('rev-parse', 'HEAD'), head);
+  run('branch', '-qf', 'base', head);
+  await assert.rejects(resetTo(dir, first, 'elsewhere'), /ran on branch/);
+  await resetTo(dir, first, 'main');
+  assert.equal(run('rev-parse', 'HEAD'), first);
 });

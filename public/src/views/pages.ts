@@ -102,7 +102,7 @@ function deploysBlock(p: Project): string {
     </div>
     ${!r || (r.loading && !r.at) ? skeletonRows(2) : ''}
     ${r?.error && !items.length ? emptyState('ph-plugs', "Couldn't load deployments", esc(r.error), '<button class="btn sm" data-act="deploy-refresh"><i class="ph ph-arrow-clockwise"></i>Retry</button>', true) : ''}
-    ${items.map((d) => `<div class="req-row ${d.status === 'ok' ? 'pass' : d.status === 'failed' ? 'fail' : 'warn'}">
+    ${items.map((d) => `<div data-key="${d.id}" class="req-row ${d.status === 'ok' ? 'pass' : d.status === 'failed' ? 'fail' : 'warn'}">
       <span class="tag ${DEPLOY_TAG[d.status]}">${d.status}</span>
       <span class="req-label">${esc(d.trigger)} <span class="mono muted">${short(d.from)}${d.to && d.to !== d.from ? ` → ${short(d.to)}` : ''}</span></span>
       <span class="req-detail">${new Date(d.started).toLocaleString()}${d.ended ? `, ${fmtDur(d.ended - d.started)}` : ''}
@@ -173,8 +173,9 @@ function requirementsBlock(p: Project): string {
 }
 
 function infoStrip(p: Project): string {
+  const url = p.url && (serviceUrl({ url: p.url }, location.href) ?? p.url); // localhost means the host PC
   const parts = [
-    p.url && `<a class="btn sm" href="${esc(p.url)}" target="_blank" rel="noopener"><i class="ph ph-globe"></i>${esc(p.url.replace(/^https?:\/\//, ''))}</a>`,
+    url && `<a class="btn sm" href="${esc(url)}" target="_blank" rel="noopener"><i class="ph ph-globe"></i>${esc(url.replace(/^https?:\/\//, '').replace(/\/$/, ''))}</a>`,
     p.db && `<span class="info-db"><i class="ph ph-database"></i><span class="mono">${esc(p.db)}</span>
       <a class="btn sm" href="/phpmyadmin/index.php?route=/database/structure&db=${encodeURIComponent(p.db)}" target="_blank" rel="noopener">phpMyAdmin</a>
       <button class="btn sm" data-act="db-backup" data-db="${esc(p.db)}" ${state.dbBusy ? 'disabled' : ''}><i class="ph ph-floppy-disk"></i>Backup</button></span>`,
@@ -292,7 +293,7 @@ function databaseSection(): string {
     </form>
     <h2 class="sub-h">Backups <span class="muted">${info.backups.length}</span></h2>
     ${info.backups.length ? `<div class="list">${info.backups.map((b) => `
-      <div class="list-row"><i class="ph ph-file-sql muted"></i>
+      <div class="list-row" data-key="${esc(b.file)}"><i class="ph ph-file-sql muted"></i>
         <div class="grow"><div class="mono">${esc(b.file)}</div><div class="sub">${esc(b.name)}, ${fmtSize(b.size)}, ${new Date(b.at).toLocaleString()}${({ 'pre-restore': ', copy made before a restore', auto: ', automatic', 'pre-pull': ', made before git pull' } as Record<string, string>)[b.kind] || ''}</div></div>
         <button class="btn sm" data-act="db-restore" data-file="${esc(b.file)}" data-db="${esc(b.name)}" ${state.dbBusy ? 'disabled' : ''}><i class="ph ph-clock-counter-clockwise"></i>Restore</button>
         <button class="icon-btn" data-act="db-delete" data-file="${esc(b.file)}" title="Delete backup" aria-label="Delete backup"><i class="ph ph-trash"></i></button>

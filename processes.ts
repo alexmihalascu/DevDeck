@@ -2,9 +2,9 @@
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 import pty, { type IPty } from '@lydell/node-pty';
-import { readScripts, runCmd, installState, PMS, isForeign, exeName } from './scan.ts';
+import { readScripts, runCmd, installState, PMS, isForeign, exeName, sameProgram } from './scan.ts';
 import {
-  shellSpec, quoteArg, runShell, runShellSync, killTree as killProcessTree, killTreeSync, listeningPids, processInfo, processTable,
+  shellSpec, quoteArg, runShell, runShellSync, killTree as killProcessTree, killTreesSync, listeningPids, processInfo, processTable,
   findExe, dockerFallback, openTerminal,
 } from './platform.ts';
 import { config, save, findApp, broadcast, clients, isDir, ROOT } from './core.ts';
@@ -53,9 +53,11 @@ export const meta = (r: Term): TermMeta => ({
   status: r.status || 'exited', code: r.code ?? null, port: r.port ?? null, killed: !!r.killed,
   startedAt: r.startedAt, endedAt: r.endedAt, conflict: r.conflict,
 });
-const CONFLICT_RE = /EADDRINUSE[^\n]*?:(\d{2,5})|address already in use[^\n]*?:(\d{2,5})|port (\d{2,5}) is (?:already )?in use/i;
-const PORT_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})/;
+const CONFLICT_RE = /EADDRINUSE[^\n]*?:(\d{2,5})(?!\d)|address already in use[^\n]*?:(\d{2,5})(?!\d)|port (\d{2,5}) is (?:already )?in use/i;
+const PORT_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})(?!\d)/;
 const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)/g, '');
+// An escape sequence cut off by the chunk boundary must not read as "something follows the port".
+const CUT_ESCAPE_RE = /\x1b(\[[0-9;?]*)?$/;
 const scriptCmd = (pm: PackageManager, script: string) => runCmd(pm, script).map((x, i) => i === 2 ? quoteArg(x) : x).join(' ');
 
 function startPty(rec: Term) {
@@ -68,16 +70,26 @@ function startPty(rec: Term) {
   Object.assign(rec, { pty: p, status: 'running', code: null, port: rec.fixedPort || null, killed: false, startedAt: Date.now(), endedAt: null, conflict: null });
   // Only inspect output from this run: the old buffer may still contain the previous run's URL/port.
   let fresh = '';
+  // The number was the last thing printed: it is recorded, but the next chunk may still add digits to it.
+  let portOpen = false, conflictOpen = false;
   p.onData((data) => {
     rec.buf = (rec.buf + data).slice(-BUF_LIMIT);
     broadcast({ t: 'output', id: rec.id, data });
-    if (!rec.port || !rec.conflict) {
+    if (!rec.port || !rec.conflict || portOpen || conflictOpen) {
       fresh = (fresh + data).slice(-4000);
-      const tail = stripAnsi(fresh);
-      const m = !rec.port && tail.match(PORT_RE);
-      if (m) { rec.port = Number(m[1]); broadcast({ t: 'term', term: meta(rec) }); }
-      const c = !rec.conflict && tail.match(CONFLICT_RE);
-      if (c) { rec.conflict = Number(c[1] || c[2] || c[3]); broadcast({ t: 'term', term: meta(rec) }); checkHealth(); }
+      const tail = stripAnsi(fresh).replace(CUT_ESCAPE_RE, '');
+      const open = (m: RegExpMatchArray) => (m.index ?? 0) + m[0].length === tail.length;
+      const m = (!rec.port || portOpen) && tail.match(PORT_RE);
+      if (m) {
+        portOpen = open(m);
+        if (rec.port !== Number(m[1])) { rec.port = Number(m[1]); broadcast({ t: 'term', term: meta(rec) }); }
+      }
+      const c = (!rec.conflict || conflictOpen) && tail.match(CONFLICT_RE);
+      if (c) {
+        conflictOpen = open(c);
+        const port = Number(c[1] || c[2] || c[3]);
+        if (rec.conflict !== port) { rec.conflict = port; broadcast({ t: 'term', term: meta(rec) }); checkHealth(); }
+      }
     }
   });
   p.onExit(({ exitCode }) => {
@@ -117,7 +129,11 @@ function installApp(appId: string, then?: string) {
   const { project, app } = findApp(appId);
   if (!project || !app || !['npm', 'pnpm', 'yarn', 'bun'].includes(app.pm)) return;
   let rec = [...terms.values()].find((r) => r.appId === appId && r.install);
-  if (rec?.status === 'running') return;
+  if (rec?.status === 'running') {
+    if (then) rec.then = then; // follow up on the install already under way
+    if (rec.killed) startAfterStop(rec);
+    return;
+  }
   if (!rec) {
     rec = { id: String(nextId++), appId, projectId: project.id, install: true, cwd: app.path, buf: '', title: `${app.name} : install` };
     terms.set(rec.id, rec);
@@ -127,6 +143,9 @@ function installApp(appId: string, then?: string) {
   startPty(rec);
 }
 
+// A start that arrives while the process is still going down runs once it is gone; a later stop or close cancels it.
+const startAfterStop = (rec: Term) => { rec.restart = true; rec.closing = false; };
+
 function spawnTerm(appId: string, script: string | null) {
   const { project, app } = findApp(appId);
   if (!project || !app) return;
@@ -134,7 +153,7 @@ function spawnTerm(appId: string, script: string | null) {
     // Re-read package.json: only real scripts with a known package manager ever reach the shell.
     if (!PMS.includes(app.pm) || !readScripts(app.path, app.pm)?.includes(script)) return;
     const existing = [...terms.values()].find((r) => r.appId === appId && r.script === script);
-    if (existing) { if (existing.status !== 'running') startPty(existing); return; }
+    if (existing) { if (existing.status !== 'running') startPty(existing); else if (existing.killed) startAfterStop(existing); return; }
   }
   const rec: Term = {
     id: String(nextId++), appId, projectId: project.id, script, pm: app.pm, cwd: app.path, buf: '',
@@ -144,6 +163,10 @@ function spawnTerm(appId: string, script: string | null) {
   try { startPty(rec); } catch (e) { terms.delete(rec.id); throw e; } // e.g. missing cwd: no ghost tab
 }
 
+// XAMPP's stop command is mysqladmin, which needs the password set in Devdeck: via the environment, never argv.
+const stopEnv = (serviceId: string | undefined): { env?: NodeJS.ProcessEnv } =>
+  serviceId === 'xampp-mysql' && config.mysql?.password ? { env: { ...process.env, MYSQL_PWD: config.mysql.password } } : {};
+
 // Killing the shell leaves its children (node, vite, ...) holding ports, so kill the whole tree.
 const forceKill = (rec: Term) => rec.pty && killProcessTree(rec.pty.pid);
 function killTree(rec: Term) {
@@ -151,7 +174,7 @@ function killTree(rec: Term) {
   rec.killed = true;
   // Services like MySQL get a graceful stop command first; hard kill only if it hangs.
   if (!rec.stopCmd) { forceKill(rec); return; }
-  runShell(rec.stopCmd, { cwd: rec.cwd }, () => {});
+  runShell(rec.stopCmd, { cwd: rec.cwd, ...stopEnv(rec.serviceId) }, () => {});
   clearTimeout(rec.forceKill);
   rec.forceKill = setTimeout(() => forceKill(rec), 15000);
 }
@@ -160,7 +183,7 @@ export function startService(serviceId: string) {
   const svc = config.services.find((s) => s.id === serviceId);
   if (!svc) return;
   let rec = [...terms.values()].find((r) => r.serviceId === serviceId);
-  if (rec?.status === 'running') return;
+  if (rec?.status === 'running') { if (rec.killed) startAfterStop(rec); return; }
   if (!rec) {
     rec = { id: String(nextId++), serviceId, projectId: SERVICES, buf: '', title: svc.name, cwd: ROOT };
     terms.set(rec.id, rec);
@@ -184,9 +207,9 @@ export function restartService(serviceId: string): Promise<void> {
     const owner = svc.port && health[svc.port];
     if (owner) {
       const expected = exeName(svc.cmd);
-      if (owner.foreign || !owner.name || !expected || owner.name.toLowerCase() !== expected) throw new Error(`Port ${svc.port} belongs to another or unidentified process. Restart refused.`);
+      if (owner.foreign || !owner.name || !expected || !sameProgram(expected, owner.name)) throw new Error(`Port ${svc.port} belongs to another or unidentified process. Restart refused.`);
       if (!svc.stopCmd || !svc.port) throw new Error('An external service needs a stop command and a port to restart.');
-      await new Promise<void>((resolve, reject) => runShell(svc.stopCmd, { cwd: isDir(svc.cwd) ? svc.cwd : ROOT, timeout: 15000 },
+      await new Promise<void>((resolve, reject) => runShell(svc.stopCmd, { cwd: isDir(svc.cwd) ? svc.cwd : ROOT, timeout: 15000, ...stopEnv(svc.id) },
         (err, _out, stderr) => err ? reject(new Error(stderr.trim() || err.message)) : resolve()));
       let stopped = false;
       for (let i = 0; i < 60; i++) {
@@ -205,12 +228,10 @@ export function restartService(serviceId: string): Promise<void> {
 }
 
 export function killAll() {
-  for (const rec of terms.values()) {
-    if (!rec.pty) continue;
-    // Services like MySQL get their graceful stop command first, so shutdown never corrupts data.
-    if (rec.stopCmd) try { runShellSync(rec.stopCmd, { cwd: rec.cwd, timeout: 10000 }); } catch {}
-    killTreeSync(rec.pty.pid);
-  }
+  const running = [...terms.values()].filter((r) => r.pty);
+  // Services like MySQL get their graceful stop command first, so shutdown never corrupts data.
+  for (const rec of running) if (rec.stopCmd) try { runShellSync(rec.stopCmd, { cwd: rec.cwd, timeout: 10000, ...stopEnv(rec.serviceId) }); } catch {}
+  killTreesSync(running.map((r) => r.pty!.pid));
 }
 
 /** Project "Start all": its services first (waiting for their ports), then its starred scripts. */
@@ -232,13 +253,17 @@ async function ensureServices(p: Project, allowStart = true): Promise<boolean> {
   if (deps.length && allowStart) {
     await checkHealth();
     if (stopped()) return false;
-    const up = (port: number | null) => { const o = port && health[port]; return !!o && !o.foreign; };
-    const pending = deps.filter((s) => !up(s.port));
+    // A port still held by our own process on its way down does not count.
+    const up = (s: { id: string; port: number | null }) => {
+      const o = s.port && health[s.port];
+      return !!o && !o.foreign && ![...terms.values()].some((r) => r.serviceId === s.id && r.pty && r.killed);
+    };
+    const pending = deps.filter((s) => !up(s));
     for (const s of pending) startService(s.id);
     // Wait (max 30 s) until every dependency with a port answers, so the backend doesn't boot into "connection refused".
     for (let i = 0; i < 60 && !stopped() && pending.some((s) => s.port); i++) {
       await checkHealth();
-      if (pending.every((s) => !s.port || up(s.port))) break;
+      if (pending.every((s) => !s.port || up(s))) break;
       await new Promise((r) => setTimeout(r, 500));
     }
     if (pending.length) await checkHealth(); // show the dependencies as up right away, not on the next 3 s tick
@@ -333,17 +358,20 @@ export const handlers: { [K in ClientMsg['t']]: Handler<K> } = {
     if (rec) { rec.restart = false; return killTree(rec); }
     // Started outside Devdeck (e.g. XAMPP panel): only a graceful stop command can reach it.
     const svc = config.services.find((s) => s.id === serviceId);
-    if (svc?.stopCmd) runShell(svc.stopCmd, { cwd: isDir(svc.cwd) ? svc.cwd : ROOT }, () => checkHealth());
+    if (svc?.stopCmd) runShell(svc.stopCmd, { cwd: isDir(svc.cwd) ? svc.cwd : ROOT, ...stopEnv(svc.id) }, () => checkHealth());
   },
   install: ({ appId }) => installApp(appId),
   // Only a process that currently owns a watched port can be killed this way; re-check fresh before killing.
   killPid: async ({ pid }) => {
     const ports = new Set([...config.services.map((s) => s.port), ...[...terms.values()].flatMap((r) => [r.port, r.conflict])].filter((p): p is number => !!p));
     const pids = await listeningPids();
-    if (![...ports].some((port) => pids[String(port)] === pid)) return;
+    if (![...ports].some((port) => pids[String(port)] === pid)) throw new Error(`Process ${pid} no longer holds a watched port. Nothing was killed.`);
     const fresh = (await processInfo([pid])).get(pid);
     const cached = procCache.get(pid);
-    if (cached?.startedAt && fresh?.startedAt !== cached.startedAt) return; // pid was reused or cannot be verified
+    // ps reports elapsed time in whole seconds, so the derived start time of one process wobbles between reads.
+    if (cached?.startedAt && !(fresh?.startedAt && Math.abs(fresh.startedAt - cached.startedAt) < 2000)) {
+      throw new Error(`Process ${pid} could not be verified as the one that was listed (the PID may have been reused). Nothing was killed.`);
+    }
     killProcessTree(pid, () => setTimeout(checkHealth, 500));
   },
   docker: ({ action, id }) => dockerAction(action, id),

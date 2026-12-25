@@ -1,6 +1,6 @@
 // xterm.js panes: one per server terminal, kept alive while hidden so output never gets lost.
 import type { TermMeta } from '../../types.ts';
-import { $ } from './util.ts';
+import { $, replayGate } from './util.ts';
 import { send } from './net.ts';
 import { state, persist, termFor } from './state.ts';
 import { render } from './render.ts';
@@ -42,9 +42,10 @@ export function addTerm(meta: TermMeta, buf: string) {
     if (key === 'c' && term.hasSelection()) { copyText(term.getSelection()).catch(() => {}).then(() => { term.clearSelection(); term.focus(); }); return false; }
     return key !== 'v';
   });
-  term.onData((data: string) => send({ t: 'input', id: meta.id, data }));
-  term.write(buf);
-  state.terms.set(meta.id, { meta, term, fit, el });
+  const gate = replayGate(term, (data) => send({ t: 'input', id: meta.id, data }));
+  term.onData(gate.input);
+  gate.replay(buf);
+  state.terms.set(meta.id, { meta, term, fit, el, replay: gate.replay });
 }
 
 export function removeTerm(id: string) {

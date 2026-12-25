@@ -77,7 +77,12 @@ if (process.argv[1]?.endsWith('cert.ts')) {
     fs.writeFileSync(files.key, c.key, { mode: 0o600 });
     const file = path.join(dir, 'config.json');
     const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
-    fs.writeFileSync(file, JSON.stringify({ ...config, tls: files }, null, 2));
+    // Temp file then rename: a crash midway must not leave a half-written config.
+    const mode = fs.existsSync(file) ? fs.statSync(file).mode & 0o777 : 0o600;
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ ...config, tls: files }, null, 2));
+    fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, file);
     console.log(`Certificate for ${hosts.join(', ')} written to ${tlsDir}\nSHA-256 ${c.fingerprint}\nRestart Devdeck and open https://<address>:4321. The browser warns once per device: compare this fingerprint with the one it shows, then continue.`);
   }
 }

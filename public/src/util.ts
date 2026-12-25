@@ -33,8 +33,8 @@ export function toast(text: string, error = false) {
   if (!box) {
     box = Object.assign(document.createElement('div'), { className: 'toasts' });
     box.setAttribute('aria-live', 'polite');
-    document.body.append(box);
   }
+  placeToasts(box);
   const el = document.createElement('div');
   el.className = `toast${error ? ' err' : ''}`;
   el.setAttribute('role', error ? 'alert' : 'status');
@@ -51,20 +51,52 @@ export function toast(text: string, error = false) {
 }
 
 /**
+ * A modal dialog covers everything outside itself, so the toast box lives in the top one (the one holding focus) and
+ * moves out again when that closes.
+ */
+function placeToasts(box: Element) {
+  const host = document.activeElement?.closest('dialog[open]') ?? [...document.querySelectorAll('dialog[open]')].pop() ?? document.body;
+  if (box.parentElement === host) return;
+  host.append(box);
+  if (host !== document.body) host.addEventListener('close', () => placeToasts(box), { once: true });
+}
+
+/** xterm answers the queries in what it writes; while a buffer is replayed, those answers must not reach the live shell. */
+export function replayGate(term: { write(data: string, done?: () => void): void }, input: (data: string) => void) {
+  let replaying = 0; // a count: a reconnect can replay again before the previous write is parsed
+  return {
+    replay(buf: string) { replaying++; term.write(buf, () => { replaying--; }); },
+    input(data: string) { if (!replaying) input(data); },
+  };
+}
+
+/**
  * Patch el's children to match html instead of replacing them, so focus, hover, scroll, running CSS animations and
- * half-typed input survive the frequent re-renders (every server message). Nodes pair up by position; a different
- * tag, or a different data-key, replaces the node.
+ * half-typed input survive the frequent re-renders (every server message). Nodes pair up by position, or by data-key
+ * wherever they moved to; a different tag, or a different data-key, replaces the node.
  */
 export function morph(el: Element, html: string) {
   const next = document.createElement('template');
   next.innerHTML = html;
+  const focused = document.activeElement as HTMLElement | null;
   patchChildren(el, next.content);
+  // Moving a node to its new place blurs whatever was focused inside it.
+  if (focused && focused !== document.activeElement && focused !== document.body && focused.isConnected) focused.focus({ preventScroll: true });
 }
-function patchChildren(from: Node, to: Node) {
+export function patchChildren(from: Node, to: Node) {
   const want = [...to.childNodes];
   let cur = from.firstChild;
   for (const n of want) {
     if (!cur) { from.appendChild(n); continue; }
+    if (n.nodeType === 1 && (n as Element).hasAttribute('data-key')) {
+      let match: ChildNode | null = cur;
+      while (match && !sameKind(match, n)) match = match.nextSibling;
+      if (match) {
+        if (match === cur) cur = cur.nextSibling; else from.insertBefore(match, cur);
+        patchNode(match, n);
+        continue;
+      }
+    }
     if (sameKind(cur, n)) { patchNode(cur, n); cur = cur.nextSibling; continue; }
     from.insertBefore(n, cur);
     const stale = cur;
@@ -84,7 +116,8 @@ function patchNode(cur: Node, n: Node) {
   const a = cur as HTMLElement, b = n as HTMLElement;
   // Only a change in what the server wants overrides what the user did: compare the markup, not the live property.
   const hadChecked = a.hasAttribute('checked'), hadValue = a.getAttribute('value');
-  for (const { name } of [...a.attributes]) if (!b.hasAttribute(name)) a.removeAttribute(name);
+  // `open` on <details> is the browser's record of the user's click, not something the markup sets.
+  for (const { name } of [...a.attributes]) if (!b.hasAttribute(name) && !(name === 'open' && a.nodeName === 'DETAILS')) a.removeAttribute(name);
   for (const { name, value } of [...b.attributes]) if (a.getAttribute(name) !== value) a.setAttribute(name, value);
   if (a instanceof HTMLTextAreaElement) return; // its text is the user's
   if (a instanceof HTMLInputElement) {
@@ -95,7 +128,13 @@ function patchNode(cur: Node, n: Node) {
   }
   // A child list another module owns (it says so with data-own) is left as is.
   if (a.hasAttribute('data-own')) return;
+  if (a.nodeName !== 'SELECT') return patchChildren(a, b);
+  // A select keeps showing the user's pick until the markup asks for a different one.
+  const picked = (el: Element) => el.querySelector('option[selected]')?.getAttribute('value') ?? null;
+  const was = picked(a), now = picked(b);
   patchChildren(a, b);
+  const select = a as HTMLSelectElement;
+  if (was !== now) select.selectedIndex = Math.max(0, [...select.options].findIndex((o) => o.hasAttribute('selected')));
 }
 
 /** Read a data-* attribute from the nearest element that has it. */

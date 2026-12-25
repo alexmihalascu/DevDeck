@@ -19,7 +19,7 @@ export function createAudit({ file }: { file: string }) {
   const trim = db.prepare('DELETE FROM audit WHERE id <= (SELECT MAX(id) FROM audit) - ?');
   return {
     record(user: string, ip: string, action: string, detail = '') {
-      db.prepare('INSERT INTO audit (at, user, ip, action, detail) VALUES (?, ?, ?, ?, ?)').run(Date.now(), user, ip, action, detail.slice(0, 300));
+      db.prepare('INSERT INTO audit (at, user, ip, action, detail) VALUES (?, ?, ?, ?, ?)').run(Date.now(), user.slice(0, 60), ip, action, detail.slice(0, 300));
       trim.run(KEEP);
     },
     list: (n = 200) => db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT ?').all(n) as unknown as AuditRow[],

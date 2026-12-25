@@ -1,5 +1,6 @@
 // Deployments: pull (or roll back), reinstall when dependencies changed, restart what was running. Every run is a row in SQLite.
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,7 +10,11 @@ import { shellSpec, restrict } from './platform.ts';
 import type { Deployment, Project } from './types.ts';
 
 const PMS = ['npm', 'pnpm', 'yarn', 'bun', 'composer'];
-const LOCKS = new Set(['package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb', 'composer.json', 'composer.lock']);
+const JS_LOCKS = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'];
+// A change to one of these means that package manager has to install again.
+const JS_DEPS = new Set(['package.json', ...JS_LOCKS]);
+const PHP_DEPS = new Set(['composer.json', 'composer.lock']);
+const LOCKFILES = new Set([...JS_LOCKS, 'composer.lock']);
 const KEEP = 50;      // deployments kept per project
 const LOG_MAX = 64_000;
 
@@ -18,6 +23,8 @@ interface Deps {
   project: (id: string) => Project | undefined;
   /** Snapshot a project's database before its code changes. Returns the backup file name. */
   backup: (db: string) => Promise<string>;
+  /** Read the projects from disk again: the new code may bring other scripts, apps or dependencies. */
+  rescan: () => void;
   /** Bring the project's scripts back up on the new code. Returns a line for the log. */
   restart: (projectId: string) => Promise<string>;
   /** Told how every deploy ended. */
@@ -30,6 +37,9 @@ interface Deps {
   secrets: () => Record<string, string>;
   saveSecrets: () => void;
 }
+
+/** Where a rollback goes, and the branch that deploy ran on (null for rows from before it was stored). */
+interface Target { hash: string; branch: string | null }
 
 const tail = (s: string, n = 4000) => (s.length > n ? `…${s.slice(-n)}` : s).trim();
 
@@ -45,8 +55,8 @@ export function createDeploys(d: Deps) {
     CREATE INDEX IF NOT EXISTS deployments_project ON deployments (project, id DESC);
   `);
   restrict(d.file);
-  // A restart in the middle of a deploy leaves a row that would stay "running" forever.
-  db.prepare("UPDATE deployments SET status = 'failed', ended = ?, log = log || 'Devdeck stopped during this deploy.\n' WHERE status = 'running'").run(Date.now());
+  // Older databases have no branch column; their rows stay null.
+  if (!db.prepare('PRAGMA table_info(deployments)').all().some((c) => c.name === 'branch')) db.exec('ALTER TABLE deployments ADD COLUMN branch TEXT');
 
   const row = (r: Record<string, unknown>): Deployment => ({
     id: Number(r.id), project: String(r.project), trigger: r.trigger as Deployment['trigger'],
@@ -78,10 +88,32 @@ export function createDeploys(d: Deps) {
   const appsToInstall = (p: Project, changed: string[]) => p.apps.filter((a) => {
     const rel = path.relative(p.path, a.path).replaceAll('\\', '/');
     const prefix = rel && rel !== '.' ? `${rel}/` : '';
-    return changed.some((f) => f.startsWith(prefix) && LOCKS.has(f.slice(prefix.length)));
+    const composer = a.pm === 'composer';
+    if (composer && !fs.existsSync(path.join(a.path, 'composer.json'))) return false;
+    return changed.some((f) => f.startsWith(prefix) && (composer ? PHP_DEPS : JS_DEPS).has(f.slice(prefix.length)));
   });
 
-  async function execute(id: number, p: Project, trigger: Deployment['trigger'], target?: string) {
+  /** Install, then put back the lockfiles the install rewrote or created: a dirty tree would block the next pull or rollback.
+   * Files the user had already changed or added are left alone. */
+  async function install(id: number, dir: string, apps: Project['apps']) {
+    if (!apps.length) return;
+    const dirty = new Set((await git.status(dir)).files.map((f) => f.path));
+    try {
+      for (const a of apps) {
+        append(id, `Dependencies changed in ${a.name}: ${a.pm} install`);
+        append(id, await runPm(a.path, a.pm));
+      }
+    } finally {
+      try {
+        const made = (await git.status(dir)).files.filter((f) => !dirty.has(f.path) && LOCKFILES.has(path.basename(f.path)) && !/(^|\/)(node_modules|vendor)\//.test(f.path));
+        for (const f of made.filter((x) => x.untracked)) fs.rmSync(path.join(dir, f.path), { force: true });
+        const tracked = made.filter((x) => !x.untracked).map((x) => x.path);
+        if (tracked.length) await git.restore(dir, tracked);
+      } catch (e) { append(id, `Lockfiles not restored: ${(e as Error).message}`); } // never hide the install's own error
+    }
+  }
+
+  async function execute(id: number, p: Project, trigger: Deployment['trigger'], target?: Target) {
     const dir = p.path;
     try {
       const from = await git.head(dir);
@@ -89,26 +121,32 @@ export function createDeploys(d: Deps) {
         try { append(id, `Database backup: ${await d.backup(p.db)}`); }
         catch (e) { append(id, `Database backup skipped (${(e as Error).message}); the deploy continues without it`); }
       }
-      if (trigger === 'rollback') append(id, `Rolling back to ${target?.slice(0, 7)}\n${tail(await git.resetTo(dir, String(target)))}`);
+      if (trigger === 'rollback') append(id, `Rolling back to ${target?.hash.slice(0, 7)}\n${tail(await git.resetTo(dir, String(target?.hash), target?.branch))}`);
       else append(id, tail(await git.remote(dir, 'pull')));
       const to = await git.head(dir);
       db.prepare('UPDATE deployments SET to_commit = ? WHERE id = ?').run(to, id);
+      d.rescan();
+      const now = d.project(p.id);
+      if (!now) throw new Error('The scan no longer finds this project after the update. Nothing was installed or restarted.');
       // Deploys that failed since the last good one may have left new code unbuilt: compare from where the oldest of them started too.
       const failed = db.prepare("SELECT from_commit FROM deployments WHERE project = ? AND status = 'failed' AND id < ? AND id > COALESCE((SELECT MAX(id) FROM deployments WHERE project = ? AND status = 'ok'), 0) ORDER BY id LIMIT 1").get(p.id, id, p.id);
+      // Compare from what the last good deploy left too: code pulled outside Deploy was never installed or built.
+      const good = db.prepare("SELECT to_commit FROM deployments WHERE project = ? AND status = 'ok' AND id < ? ORDER BY id DESC LIMIT 1").get(p.id, id);
+      const last = good?.to_commit as string | null | undefined;
+      const deployed = last && await git.hasCommit(dir, last) ? last : from; // the commit may be gone from the repo
       const base = failed ? (failed.from_commit as string | null) : from;
-      if (to && (from !== to || base !== to)) { // from=null on an unborn repo: the first pull still needs install/build
-        // Both ranges: a rollback can land exactly on `base` and still has to rebuild.
+      if (to && (from !== to || base !== to || deployed !== to)) { // from=null on an unborn repo: the first pull still needs install/build
+        // All ranges: a rollback can land exactly on `base` and still has to rebuild.
         const since = (c: string | null) => git.changedBetween(dir, c || '4b825dc642cb6eb9a060e54bf8d69288fbee4904', to);
-        for (const a of appsToInstall(p, [...await since(base), ...await since(from)])) {
-          append(id, `Dependencies changed in ${a.name}: ${a.pm} install`);
-          append(id, await runPm(a.path, a.pm));
-        }
+        const stale = appsToInstall(now, [...await since(base), ...await since(from), ...await since(deployed)]);
+        await install(id, dir, stale);
         // The build runs on every app that has the script, once the code changed.
         const script = d.buildScript(p.id);
-        for (const a of script ? p.apps.filter((x) => x.scripts.includes(script)) : []) {
+        for (const a of script ? now.apps.filter((x) => x.scripts.includes(script)) : []) {
           append(id, `Build ${a.name}: ${a.pm} run ${script}`);
           append(id, await runPm(a.path, a.pm, script));
         }
+        if (stale.length) d.rescan(); // the apps' install state changed
       } else append(id, 'Already up to date.');
       append(id, await d.restart(p.id));
       db.prepare("UPDATE deployments SET status = 'ok', ended = ? WHERE id = ?").run(Date.now(), id);
@@ -128,12 +166,12 @@ export function createDeploys(d: Deps) {
   }
 
   /** Start a deploy and return its row at once; it finishes in the background (the row says how it went). */
-  async function start(projectId: string, trigger: Deployment['trigger'], target?: string): Promise<Deployment> {
+  async function start(projectId: string, trigger: Deployment['trigger'], target?: Target): Promise<Deployment> {
     const p = d.project(projectId);
     if (!p || !git.isRepo(p.path)) throw fail('Not a git repository');
     if (trigger === 'rollback' && !target) throw fail('Nothing to roll back to.');
     // Read before the check: from here to the INSERT nothing awaits, so inFlight always has its running row.
-    const from = await git.head(p.path);
+    const from = await git.head(p.path), branch = await git.branch(p.path);
     if (inFlight.has(p.id)) {
       if (trigger !== 'webhook') throw fail('A deploy of this project is already running.', 409);
       pending.add(p.id); // a push must not get lost: deploy once more when this one ends
@@ -141,8 +179,8 @@ export function createDeploys(d: Deps) {
     }
     inFlight.add(p.id);
     try {
-      const info = db.prepare("INSERT INTO deployments (project, trigger, from_commit, status, started) VALUES (?, ?, ?, 'running', ?)")
-        .run(p.id, trigger, from, Date.now());
+      const info = db.prepare("INSERT INTO deployments (project, trigger, from_commit, branch, status, started) VALUES (?, ?, ?, ?, 'running', ?)")
+        .run(p.id, trigger, from, branch, Date.now());
       const id = Number(info.lastInsertRowid);
       d.changed(p.id);
       void execute(id, p, trigger, target);
@@ -155,13 +193,18 @@ export function createDeploys(d: Deps) {
 
   return {
     start,
+    /** A restart in the middle of a deploy leaves a row that would stay "running" forever. Only the instance that owns the port may call this. */
+    recover() {
+      db.prepare("UPDATE deployments SET status = 'failed', ended = ?, log = log || 'Devdeck stopped during this deploy.\n' WHERE status = 'running'").run(Date.now());
+    },
     list: (projectId: string, n = 20) => db.prepare('SELECT * FROM deployments WHERE project = ? ORDER BY id DESC LIMIT ?').all(projectId, n).map(row),
     get,
     /** Roll back to the commit a deployment started from. */
     rollback(deployId: number) {
       const dep = get(deployId);
       if (!dep?.from) throw fail('That deploy has no earlier commit to return to.', 404);
-      return start(dep.project, 'rollback', dep.from);
+      const branch = db.prepare('SELECT branch FROM deployments WHERE id = ?').get(deployId)!.branch as string | null;
+      return start(dep.project, 'rollback', { hash: dep.from, branch });
     },
     /** The webhook secret of a project, created on first use. */
     secret(projectId: string, rotate = false) {

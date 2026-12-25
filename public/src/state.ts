@@ -13,7 +13,7 @@ const savedFavorites = store.get<unknown>('favorite-projects', []);
 const savedFilter = store.get<ProjectFilter>('project-filter', 'all');
 export type XTerm = InstanceType<typeof Terminal>;
 export type Fit = InstanceType<typeof FitAddon.FitAddon>;
-export interface TermView { meta: TermMeta & { sized?: boolean }; term: XTerm; fit: Fit; el: HTMLElement }
+export interface TermView { meta: TermMeta & { sized?: boolean }; term: XTerm; fit: Fit; el: HTMLElement; replay: (buf: string) => void }
 
 export interface GitView {
   projectId: string;
@@ -71,6 +71,12 @@ export function persist() {
   store.set('project-filter', state.projectFilter);
 }
 
+/** A config change applied locally: projects merge by id, every other key in the patch replaces. */
+export const mergeConfig = (config: PublicConfig, patch: Partial<PublicConfig>): PublicConfig => ({
+  ...config, ...patch,
+  projects: config.projects.map((p) => patch.projects?.find((x) => x.id === p.id) ?? p),
+});
+
 // ---------- selectors ----------
 export const termsOf = (pred: (m: TermMeta) => boolean) => [...state.terms.values()].map((t) => t.meta).filter(pred);
 export const termFor = (appId: string, script: string) => [...state.terms.values()].find((t) => t.meta.appId === appId && t.meta.script === script);
@@ -108,7 +114,7 @@ export function toggleFavorite(projectId: string) {
 }
 
 /** Open host-local service URLs on the machine hosting Devdeck, including from a LAN client. */
-export function serviceUrl(svc: Service, base: string): string | null {
+export function serviceUrl(svc: Pick<Service, 'url'>, base: string): string | null {
   if (!svc.url) return null;
   try {
     const url = new URL(svc.url, base);

@@ -76,8 +76,8 @@ function toolbar(project: Project | undefined, grid: boolean) {
 }
 function toolbarBody(project: Project | undefined, grid: boolean) {
   if (!project) return `<div class="tb-title"><h1>Dashboard</h1><span class="row-sub">Usage, processes and projects at a glance</span></div>
-    <button class="btn" data-act="import" data-kind="project"><i class="ph ph-download-simple"></i>Import project</button>
-    <button class="btn" data-act="import" data-kind="root"><i class="ph ph-folder-plus"></i>Add workspace</button>`;
+    <button class="btn host-only" data-act="import" data-kind="project"><i class="ph ph-download-simple"></i>Import project</button>
+    <button class="btn host-only" data-act="import" data-kind="root"><i class="ph ph-folder-plus"></i>Add workspace</button>`;
   if (project.id === SERVICES) return `<div class="tb-title"><h1>Services</h1><span class="row-sub">Databases and servers that live outside your projects</span></div>
     <button class="btn btn-primary" data-act="edit-service"><i class="ph ph-plus"></i>Add service</button>
     <button class="btn" data-act="detect-xampp"><i class="ph ph-magic-wand"></i>Detect XAMPP</button>${termsOf((m) => m.projectId === SERVICES).length > 1 ? viewToggle(grid) : ''}`;

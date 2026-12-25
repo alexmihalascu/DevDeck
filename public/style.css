@@ -1,7 +1,7 @@
 /* Tokens: zinc neutrals, blue primary, emerald for healthy state. Geist + Geist Mono throughout. */
 :root {
   --bg: #fcfcfd; --sidebar: #fafafa; --surface: #ffffff; --hover: #f4f4f5; --active: #ffffff;
-  --line: #e4e4e7; --line-strong: #d4d4d8; --text: #18181b; --muted: #71717a; --faint: #a1a1aa;
+  --line: #e4e4e7; --line-strong: #d4d4d8; --text: #18181b; --muted: #71717a; --faint: #6e6e76;
   --accent: oklch(0.488 0.217 264); --accent-soft: oklch(0.488 0.217 264 / 0.08); --accent-ink: #ffffff;
   --ok: #10b981; --ok-ink: #047857; --ok-soft: #10b98114; --warn: #f59e0b; --warn-ink: #b45309; --warn-soft: #f59e0b14;
   --danger: #dc2626; --danger-soft: #dc262612;
@@ -390,8 +390,8 @@ dialog.wide[open] { display: flex; flex-direction: column; }
 .page.full.visible { display: flex; }
 .git { flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .git-empty { margin: auto; }
-.git-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
-.git-out { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: 11.5px "Geist Mono Variable", monospace; text-align: right; }
+.git-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.git-out { flex: 1 1 100px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: 11.5px "Geist Mono Variable", monospace; text-align: right; }
 .git-out.err { color: var(--danger); }
 .git-body { flex: 1; display: grid; grid-template-columns: 340px minmax(0, 1fr); min-height: 0; }
 .git-side { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--line); background: var(--sidebar); }
@@ -636,6 +636,11 @@ dialog.settings-modal[open] { display: flex; animation: settle .18s ease-out; }
 .req-row.ok .ph-fill { color: var(--good); } .req-row.fail .ph-fill { color: var(--bad); } .req-row.warn .ph-fill { color: var(--warn); } .req-row.unknown .ph-fill { color: var(--faint); }
 .req-label { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .req-detail { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* deploys: the first cell is a status word, not an icon, and the log opens inside the row */
+.deploys .req-row { grid-template-columns: minmax(56px, auto) minmax(160px, 260px) minmax(0, 1fr) auto; }
+.deploys .req-row > .tag { justify-self: start; }
+.deploys .req-detail { overflow: visible; white-space: normal; min-width: 0; }
+.deploys pre { max-height: 320px; overflow: auto; }
 .app-top .good { color: var(--good); font-size: 18px; } .app-top .bad { color: var(--bad); font-size: 18px; }
 .center { justify-self: center; }
 /* hero numbers: proportional system sans, never wrap */
@@ -704,3 +709,4 @@ dialog.settings-modal[open] { display: flex; animation: settle .18s ease-out; }
 .boot .proj-settings { border: 0; border-radius: 0; border-bottom: 1px solid var(--line); background: none; }
 .boot .boot-note { margin: 0; padding: 10px 14px; }
 .boot select { margin-left: 6px; }
+@media (max-width: 700px) { .deploys .req-row { grid-template-columns: auto minmax(0, 1fr); } }

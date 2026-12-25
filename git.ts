@@ -134,10 +134,20 @@ export function clone(url: string, dest: string, { local = false } = {}) {
 
 export const head = async (dir: string) => (await git(dir, ['rev-parse', 'HEAD'], { allowFail: true })).trim() || null;
 export const changedBetween = async (dir: string, from: string, to: string) => (await git(dir, ['diff', '--name-only', from, to], { allowFail: true })).split('\n').map((l) => l.trim()).filter(Boolean);
-/** Roll the branch back to a commit. Only with a clean working tree: nothing uncommitted is ever thrown away. */
-export async function resetTo(dir: string, hash: string) {
+/** The checked-out branch, null when HEAD is detached. */
+export const branch = async (dir: string) => (await git(dir, ['symbolic-ref', '--short', '-q', 'HEAD'], { allowFail: true })).trim() || null;
+export const hasCommit = async (dir: string, hash: string) => (await git(dir, ['rev-parse', '-q', '--verify', `${hash}^{commit}`], { allowFail: true })).trim() !== '';
+/** Put tracked files back to their committed (index) content. */
+export const restore = (dir: string, files: string[]) => git(dir, ['checkout', '--', ...files]);
+/** Roll the branch back to a commit. Only with a clean working tree: nothing uncommitted is ever thrown away.
+ * Only on a branch whose commits are all upstream (reset would lose unpushed ones), and on `expected` when given. */
+export async function resetTo(dir: string, hash: string, expected?: string | null) {
   if (!/^[0-9a-f]{7,40}$/i.test(hash)) throw fail('Bad commit hash');
   if ((await status(dir)).files.length) throw fail('The working tree has uncommitted changes. Commit or stash them first.');
+  if (expected && await branch(dir) !== expected) throw fail(`That deploy ran on branch "${expected}". Check it out first.`);
+  const ahead = (await git(dir, ['rev-list', '--count', '@{u}..HEAD'], { allowFail: true })).trim();
+  if (!ahead) throw fail('This branch has no upstream, so a rollback could lose commits. Set one and push first.');
+  if (ahead !== '0') throw fail(`This branch has ${ahead} unpushed commit(s) that a rollback would destroy. Push them first.`);
   return git(dir, ['reset', '--hard', hash]);
 }
 

@@ -50,7 +50,7 @@ export function renderNotify() {
 }
 
 // ---------- ask: the app's own confirm / prompt ----------
-export interface AskField { name: string; label: string; type?: 'text' | 'password'; value?: string; placeholder?: string; hint?: string; numeric?: boolean; min?: number }
+export interface AskField { name: string; label: string; type?: 'text' | 'password' | 'checkbox'; value?: string; placeholder?: string; hint?: string; numeric?: boolean; min?: number }
 export interface AskOptions { title: string; text?: string; fields?: AskField[]; ok?: string; danger?: boolean }
 let askDone: ((v: Record<string, string> | null) => void) | null = null;
 /** Resolves with the field values, or null when cancelled. Passwords are typed into real password inputs, never prompt(). */
@@ -61,7 +61,7 @@ export function ask(o: AskOptions): Promise<Record<string, string> | null> {
   $('#ask-text').textContent = o.text || '';
   $('#ask-text').hidden = !o.text;
   $('#ask-error').textContent = '';
-  $('#ask-fields').innerHTML = (o.fields || []).map((f, i) => `<div class="ask-field">
+  $('#ask-fields').innerHTML = (o.fields || []).map((f, i) => f.type === 'checkbox' ? `<label class="check"><input type="checkbox" name="${esc(f.name)}"> ${esc(f.label)}</label>` : `<div class="ask-field">
     <label for="ask-${i}">${esc(f.label)}</label>
     <input id="ask-${i}" name="${esc(f.name)}" class="field${f.numeric || f.type === 'password' ? ' mono' : ''}" type="${f.type || 'text'}" value="${esc(f.value || '')}"
       placeholder="${esc(f.placeholder || '')}" autocomplete="${f.type === 'password' ? 'new-password' : 'off'}" spellcheck="false"
@@ -131,17 +131,19 @@ let logSource: LogSource | null = null;
 let logTimer: number | undefined;
 let logGeneration = 0;
 export async function loadLog() {
+  const source = logSource;
   const pre = $('#log-body');
   const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
   try {
     const r = typeof logSource === 'object' && logSource
       ? await api('POST', '/api/docker/logs', { id: logSource.docker })
       : await api('POST', '/api/log', { path: logSource });
+    if (source !== logSource) return; // another log was opened while this one loaded
     $('#log-meta').textContent = r.missing ? 'File does not exist yet. It appears once the service writes to it.'
       : `${(r.size / 1024).toFixed(1)} KB, updated ${new Date(r.mtime).toLocaleTimeString()}${r.truncated ? ', showing the last 96 KB' : ''}`;
     pre.textContent = r.text || '';
     if (atBottom) pre.scrollTop = pre.scrollHeight;
-  } catch (err) { $('#log-meta').textContent = (err as Error).message; }
+  } catch (err) { if (source === logSource) $('#log-meta').textContent = (err as Error).message; }
 }
 export async function openLog(src: LogSource) {
   const generation = ++logGeneration;
@@ -161,9 +163,13 @@ export const stopLogFollow = () => { logGeneration++; clearInterval(logTimer); }
 
 // ---------- git ----------
 const statusCode = (f: GitFile) => f.untracked ? 'new' : (f.x !== ' ' ? f.x : f.y);
+// Both outlive the view, which is rebuilt on every visit: unsent commit messages and projects with a command running.
+// Memory only, never browser storage.
+const gitDrafts = new Map<string, string>();
+const gitBusy = new Set<string>();
 export async function loadGit(projectId: string, { keep = false } = {}) {
   const prev = state.gitView?.projectId === projectId && keep ? state.gitView : null;
-  const v = state.gitView = prev || { projectId, data: null, file: null, commit: null, diff: '', checked: new Set<string>(), output: '', message: '' };
+  const v = state.gitView = prev || { projectId, data: null, file: null, commit: null, diff: '', checked: new Set<string>(), output: gitBusy.has(projectId) ? 'Working...' : '', busy: gitBusy.has(projectId), message: gitDrafts.get(projectId) ?? '' };
   if (!prev) drawGit();
   try {
     const data = await api('POST', '/api/git/status', { projectId });
@@ -197,28 +203,42 @@ export async function gitSelect({ file, commit }: { file?: string; commit?: stri
   v.diffLoading = false;
   drawGit();
 }
-export async function gitRun(url: string, body: Record<string, unknown>) {
+/** Resolves true when the command ran and succeeded. */
+export async function gitRun(url: string, body: Record<string, unknown>): Promise<boolean> {
   const v = state.gitView;
-  if (!v) return;
-  v.busy = true;
-  v.output = 'Working...';
+  if (!v || gitBusy.has(v.projectId)) return false;
+  const { projectId } = v;
+  gitBusy.add(projectId);
+  Object.assign(v, { busy: true, output: 'Working...', ok: undefined });
   drawGit();
-  try { v.output = (await api('POST', url, { projectId: v.projectId, ...body })).output; v.ok = true; } catch (err) { v.output = (err as Error).message; v.ok = false; }
-  v.busy = false;
-  if (state.gitView !== v) return;
-  await loadGit(v.projectId, { keep: true });
+  let output: string, ok = false;
+  try { output = (await api('POST', url, { projectId, ...body })).output; ok = true; } catch (err) { output = (err as Error).message; }
+  gitBusy.delete(projectId);
+  // The user may have left and come back, which made a new view for the same project.
+  const cur = state.gitView?.projectId === projectId ? state.gitView : null;
+  if (cur) Object.assign(cur, { busy: false, output, ok });
+  const page = $('#page');
+  if (!cur || page.dataset.view !== `git:${projectId}` || !page.classList.contains('visible')) {
+    toast(`${projectOf(projectId)?.name ?? 'Git'}: ${output?.split('\n').filter(Boolean).pop() || (ok ? 'done' : 'failed')}`, !ok);
+  }
+  if (cur) await loadGit(projectId, { keep: true });
+  return ok;
 }
 export function gitCommit() {
   const v = state.gitView;
-  if (!v?.data) return;
+  if (!v?.data || v.busy) return;
   const files = v.data.files.map((f) => f.path).filter((p) => v.checked.has(p));
   if (!files.length) return toast('Select at least one file.', true);
-  v.message = $<HTMLTextAreaElement>('#git-msg').value;
-  gitRun('/api/git/commit', { message: v.message, files }).then(() => {
-    if (state.gitView !== v || !v.ok) return;
-    v.message = '';
+  const { projectId } = v;
+  const message = v.message = $<HTMLTextAreaElement>('#git-msg').value;
+  gitRun('/api/git/commit', { message, files }).then((ok) => {
+    if (!ok || (gitDrafts.get(projectId) ?? message) !== message) return; // failed, or a new message was typed meanwhile
+    gitDrafts.delete(projectId);
+    const cur = state.gitView;
+    if (cur?.projectId !== projectId) return;
+    cur.message = '';
     const msg = $<HTMLTextAreaElement>('#git-msg');
-    if (msg && document.querySelector('#page')?.getAttribute('data-view') === `git:${v.projectId}`) msg.value = '';
+    if (msg && $('#page').dataset.view === `git:${projectId}`) msg.value = '';
     drawGit();
   });
 }
@@ -245,7 +265,7 @@ export function drawGit() {
       <span class="tag"><i class="ph ph-git-branch"></i>${esc(d.branch || 'detached')}</span>
       ${d.upstream ? `<span class="muted mono small">${esc(d.upstream)}</span>` : '<span class="muted small">no upstream</span>'}
       ${d.ahead ? `<span class="tag ok">${d.ahead} ahead</span>` : ''}${d.behind ? `<span class="tag warn">${d.behind} behind</span>` : ''}
-      <span class="git-out ${v.ok === false ? 'err' : ''}" title="${esc(v.output)}">${esc(v.output?.split('\n').filter(Boolean).pop() || '')}</span>
+      <span class="git-out ${v.error || v.ok === false ? 'err' : ''}" title="${esc(v.error || v.output)}">${esc((v.error || v.output)?.split('\n').filter(Boolean).pop() || '')}</span>
       <button class="btn sm" data-act="git-refresh" ${busy}><i class="ph ph-arrow-clockwise"></i>Refresh</button>
       <button class="btn sm" data-act="git-remote" data-action="fetch" ${busy}><i class="ph ph-cloud-arrow-down"></i>Fetch</button>
       <button class="btn sm" data-act="git-remote" data-action="pull" ${busy}><i class="ph ph-arrow-down"></i>Pull</button>
@@ -283,15 +303,19 @@ export function drawGit() {
   // morph leaves the textarea (and so its focus and text) alone; only a freshly created one needs the saved message.
   const ta = $<HTMLTextAreaElement>('#git-msg');
   if (ta.value !== msg) ta.value = msg;
+  ta.oninput = () => { v.message = ta.value; gitDrafts.set(v.projectId, ta.value); };
   if (focused && document.activeElement !== ta) ta.focus();
 }
 
 // ---------- env files ----------
+// Unsaved edits by file path (so per project too). Memory only: these are secrets.
+const envDrafts = new Map<string, string>();
+window.addEventListener('beforeunload', (e) => { if (envDrafts.size) e.preventDefault(); });
 export function openEnv(p: Project) {
   const prev = state.envView;
   const file = prev?.projectId === p.id && p.envFiles.includes(prev.file) ? prev.file : p.envFiles.find((f) => /\.env$/.test(f)) || p.envFiles[0];
   if (!file) { state.envView = null; drawEnv(); return; }
-  state.envView = { projectId: p.id, file, text: '', reveal: false, editing: false };
+  state.envView = { projectId: p.id, file, text: '', reveal: false, editing: envDrafts.has(file) };
   void loadEnv();
 }
 export async function loadEnv() {
@@ -303,6 +327,7 @@ export async function loadEnv() {
     if (state.envView !== v || v.file !== file) return; // user switched files while loading
     v.text = text;
     v.error = null;
+    v.editing ||= envDrafts.has(file);
   } catch (err) {
     if (state.envView !== v || v.file !== file) return;
     v.error = (err as Error).message;
@@ -316,11 +341,22 @@ export async function saveEnv() {
   const text = $<HTMLTextAreaElement>('#env-text').value;
   try {
     await api('POST', '/api/env/write', { file, text });
-    if (state.envView !== v || v.file !== file) return; // don't overwrite another file's view
-    Object.assign(v, { text, editing: false });
+    if ((envDrafts.get(file) ?? text) === text) envDrafts.delete(file);
     toast('Saved. The previous version is kept in data/env-backups.');
+    if (state.envView !== v || v.file !== file) { if (state.envView?.file === file) await loadEnv(); return; } // don't overwrite another file's view
+    Object.assign(v, { text, editing: envDrafts.has(file) });
     drawEnv();
   } catch (err) { toast((err as Error).message, true); }
+}
+export async function cancelEnv() {
+  const v = state.envView;
+  if (!v) return;
+  const { file } = v;
+  if (envDrafts.has(file) && !await ask({ title: 'Discard your changes?', text: 'The edits to this file have not been saved.', ok: 'Discard', danger: true })) return;
+  envDrafts.delete(file);
+  if (state.envView !== v || v.file !== file) return;
+  v.editing = false;
+  drawEnv();
 }
 const SECRET_RE = /pass|secret|token|key|private|auth|credential|dsn|url/i;
 export function drawEnv() {
@@ -349,7 +385,11 @@ export function drawEnv() {
         : `<div class="env-table">${rows || '<p class="muted pad">Empty file.</p>'}</div>`}
     </section>
   </div>`;
-  if (v.editing) $<HTMLTextAreaElement>('#env-text').value = v.text;
+  const ta = $<HTMLTextAreaElement>('#env-text'); // absent when not editing, or when the file could not be read
+  if (!ta) return;
+  ta.value = envDrafts.get(v.file) ?? v.text;
+  const { file } = v;
+  ta.oninput = () => { if (ta.value === v.text.replace(/\r\n/g, '\n')) envDrafts.delete(file); else envDrafts.set(file, ta.value); };
 }
 
 // ---------- settings (section nav with search, grouped rows) ----------

@@ -31,5 +31,5 @@ export const newPassword = () => Array.from(crypto.getRandomValues(new Uint8Arra
 export function fillTemplate(key: string, pw = newPassword()) {
   const t = SERVICE_TEMPLATES[key];
   if (!t) return null;
-  return { name: t.name, cmd: t.cmd(pw), stopCmd: `docker stop ${t.container}`, port: String(t.port), hint: `Connection: ${t.url(pw)}` };
+  return { name: t.name, cmd: t.cmd(pw), stopCmd: `docker stop ${t.container}`, port: String(t.port), hint: `Connection: ${t.url(pw)}. If the ${t.container} volume already exists, it keeps its old password, not this one.` };
 }

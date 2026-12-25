@@ -3,6 +3,8 @@ import { before, after, test } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { WebSocket } from 'ws';
 import { startTestServer } from './helpers/server.ts';
 import { totp } from '../auth.ts';
@@ -287,4 +289,79 @@ test('a sign-in completed with a two-factor code is written to the audit log', a
   assert.equal(entry?.user, 'reviewer');
   const log = JSON.stringify(items);
   assert.ok(!log.includes(ticket) && !log.includes(cookie.split('=')[1]) && !items.some((x: { detail: string }) => x.detail.includes(code)));
+});
+
+test('a partial config update leaves the rest alone, and tabs are told only about real changes', async (t) => {
+  await request('/api/remote-shell', 'POST', { enabled: false });
+  const before = await (await request('/api/config')).json();
+  assert.ok(before.projects.length >= 2);
+  const [first, ...rest] = before.projects;
+  const ws = await openSocket();
+  t.after(() => ws.terminate());
+  let told = 0;
+  ws.on('message', (raw) => { if (JSON.parse(String(raw)).t === 'config') told++; });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
+  const after = await (await request('/api/config', 'PUT', { projects: [{ ...first, name: 'Only this one' }] })).json();
+  assert.deepEqual(after.roots, before.roots);
+  assert.deepEqual(after.manual, before.manual);
+  assert.deepEqual(after.projects.slice(1), rest);
+  assert.equal(after.projects[0].name, 'Only this one');
+  await settle();
+  assert.equal(told, 1);
+  assert.equal((await request('/api/config', 'PUT', {})).status, 200);
+  await request('/api/config');
+  await request('/api/scan', 'POST', {});
+  await settle();
+  assert.equal(told, 1, 'nothing changed, nothing sent');
+  const put = async (project: object) => (await (await request('/api/config', 'PUT', { projects: [project] })).json()).projects[0];
+  assert.equal((await put({ id: first.id, hidden: true })).hidden, true);
+  const kept = await put({ id: first.id });
+  assert.equal(kept.hidden, true, 'an absent field keeps its value');
+  assert.equal(kept.name, 'Only this one');
+  assert.equal((await put({ id: first.id, hidden: false })).hidden, false);
+});
+
+test('sign-in floods cannot fill the audit log', async () => {
+  const user = 'u'.repeat(500);
+  const attempt = () => request('/api/login', 'POST', { user, password: 'wrong' });
+  let status = 0;
+  for (let i = 0; i < 12 && status !== 429; i++) status = (await attempt()).status;
+  assert.equal(status, 429);
+  const items = async () => (await (await request('/api/audit')).json()).items as { user: string }[];
+  const before = await items();
+  assert.ok(before.every((x) => x.user.length <= 60));
+  assert.equal((await attempt()).status, 429);
+  assert.equal((await items()).length, before.length);
+});
+
+test('a webhook for another GitHub event than push deploys nothing', async () => {
+  const { projects } = await (await request('/api/config')).json();
+  const id = projects[0].id;
+  const { secret } = await (await request('/api/deploy/hook', 'POST', { projectId: id })).json();
+  const hook = (event: string, signature = `sha256=${crypto.createHmac('sha256', secret).update('{}').digest('hex')}`) =>
+    fetch(`${server.url}/hooks/deploy/${encodeURIComponent(id)}`, {
+      method: 'POST', headers: { 'x-github-event': event, 'x-hub-signature-256': signature }, body: '{}', signal: AbortSignal.timeout(5000),
+    });
+  assert.equal((await hook('issues', 'sha256=00')).status, 401);
+  const skipped = await hook('issues');
+  assert.equal(skipped.status, 200);
+  assert.match((await skipped.json()).skipped, /issues/);
+});
+
+test('a config that cannot be saved during the git refresh does not kill the server', async (t) => {
+  const project = path.join(server.dir, 'repo');
+  fs.mkdirSync(project);
+  fs.writeFileSync(path.join(project, 'package.json'), '{}');
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: project });
+  git('init', '-q', '-b', 'main');
+  assert.equal((await request('/api/folders', 'POST', { path: project, kind: 'project' })).status, 200);
+  git('checkout', '-q', '-b', 'moved');
+  const tmp = path.join(server.dir, 'config.json.tmp');
+  fs.mkdirSync(tmp); // every save fails from here
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const ws = await openSocket(); // connecting refreshes git
+  t.after(() => ws.terminate());
+  for (let i = 0; i < 50 && !server.output().includes('config not saved'); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.match(server.output(), /config not saved/);
+  assert.equal((await request('/api/me')).status, 200);
 });

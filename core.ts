@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { WebSocket } from 'ws';
 import { scanAll, merge, pathKey } from './scan.ts';
-import { detectStack, restrict, restrictDir } from './platform.ts';
+import { detectStack, dropStandalone, restrict, restrictDir } from './platform.ts';
 import { open, seal } from './vault.ts';
 import type { App, Config, Project, PublicConfig, ServerMsg, Service } from './types.ts';
 
@@ -29,6 +29,7 @@ for (const f of [CONFIG_FILE, `${CONFIG_FILE}.bak`]) {
   catch { try { fs.renameSync(f, `${f}.corrupt-${Date.now()}`); } catch {} }
 }
 config.excluded ||= [];
+dropStandalone(config.services || []);
 // Secrets sit sealed in config.json (vault.ts) and open in memory.
 const SECRET_FIELDS = (c: Config, f: (v: string) => string) => {
   if (c.mysql?.password) c.mysql.password = f(c.mysql.password);
@@ -90,7 +91,7 @@ export function rescan() {
     .filter((p) => pathKey(p.id) !== pathKey(ROOT)) // Devdeck itself is not a project
     .filter((p) => !(htdocs && pathKey(path.dirname(p.path)) === htdocs && XAMPP_SAMPLES.has(p.name.toLowerCase())))
     .map((p) => htdocs && pathKey(p.path).startsWith(htdocs + path.sep)
-      ? { ...p, url: `http://localhost/${p.path.slice(htdocs.length + 1).replaceAll('\\', '/')}/` } : p), config.manual);
+      ? { ...p, url: `http://localhost/${p.path.slice(htdocs.length + 1).replaceAll('\\', '/')}/` } : p), config.manual, config.roots, config.excluded);
   save();
 }
 export function findApp(appId: string | undefined): { project?: Project; app?: App } {

@@ -70,11 +70,12 @@ export function shellSpec(cmd: string | undefined, mode: 'pty' | 'exec', platfor
   return { file: pickShell(env, exists), args: [...(platform === 'darwin' ? ['-l'] : []), ...(cmd ? ['-c', cmd] : [])] };
 }
 
-export const runShell = (cmd: string, opts: { cwd?: string; timeout?: number }, cb: (err: Error | null, stdout: string, stderr: string) => void) => {
+export interface ShellOpts { cwd?: string; timeout?: number; env?: NodeJS.ProcessEnv }
+export const runShell = (cmd: string, opts: ShellOpts, cb: (err: Error | null, stdout: string, stderr: string) => void) => {
   const { file, args } = shellSpec(cmd, 'exec');
   return execFile(file, args, { windowsHide: true, ...opts }, cb);
 };
-export const runShellSync = (cmd: string, opts: { cwd?: string; timeout?: number }) => {
+export const runShellSync = (cmd: string, opts: ShellOpts) => {
   const { file, args } = shellSpec(cmd, 'exec');
   execFileSync(file, args, { stdio: 'ignore', windowsHide: true, ...opts });
 };
@@ -164,6 +165,32 @@ export function killTreeSync(pid: number) {
   if (!Number.isInteger(pid) || pid <= 1) return;
   if (WIN) { try { execFileSync(TASKKILL, ['/T', '/F', '/PID', String(pid)], { stdio: 'ignore' }); } catch {} return; }
   signalAll(pid, descendants(pid), 'SIGKILL');
+}
+/**
+ * Shutdown of several trees at once, synchronously. POSIX: SIGTERM all, one shared wait (at most GRACE_MS) until they
+ * are gone, SIGKILL what is left. Windows: taskkill /F each.
+ */
+export function killTreesSync(pids: number[]) {
+  const roots = pids.filter((pid) => Number.isInteger(pid) && pid > 1);
+  if (WIN) { roots.forEach(killTreeSync); return; }
+  if (!roots.length) return;
+  const trees = roots.map((pid) => ({ pid, all: descendants(pid) }));
+  const known = new Set(trees.flatMap((t) => [t.pid, ...t.all]));
+  for (const t of trees) signalAll(t.pid, t.all, 'SIGTERM');
+  // Zombies count as gone: they are dead and only wait to be reaped, which cannot happen while we block here.
+  const alive = (): number[] => {
+    try {
+      return execFileSync('ps', ['-A', '-o', 'pid=,pgid=,stat='], { encoding: 'utf8', timeout: 2000 }).split('\n')
+        .map((l) => l.trim().split(/\s+/))
+        .filter(([pid, pgid, stat]) => stat && !stat.startsWith('Z') && (known.has(Number(pid)) || roots.includes(Number(pgid))))
+        .map(([pid]) => Number(pid));
+    } catch { return [...known]; }
+  };
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const end = Date.now() + GRACE_MS;
+  let left = alive();
+  while (left.length && Date.now() < end) { Atomics.wait(pause, 0, 0, 100); left = alive(); }
+  for (const pid of left) try { process.kill(pid, 'SIGKILL'); } catch {}
 }
 
 // ---------- listening ports ----------
@@ -274,12 +301,18 @@ export function openTerminal(name: string, tabs: Tab[]) {
 export interface LaunchCtx { node: string; root: string; data: string; port: number; scheme?: "http" | "https" }
 const NODE_ARGS = ['--disable-warning=ExperimentalWarning', 'server.ts'];
 
+// Settings given as environment variables: a login item starts with a bare environment, so launchers carry them along.
+const launchEnv = (ctx: LaunchCtx, env: NodeJS.ProcessEnv): [string, string][] => ([
+  ['PORT', env.PORT], ['HOST', env.HOST], ['DEVDECK_DATA_DIR', env.DEVDECK_DATA_DIR && ctx.data], // ctx.data is the resolved path
+] as [string, string | undefined][]).filter((e): e is [string, string] => !!e[1]);
+
 /** Starts Devdeck detached (a second copy exits on its own); optionally opens the browser. VBScript on Windows, sh elsewhere. */
-export function launcherScript(ctx: LaunchCtx, openBrowser: boolean, platform: Platform = P): string {
+export function launcherScript(ctx: LaunchCtx, openBrowser: boolean, platform: Platform = P, env: NodeJS.ProcessEnv = process.env): string {
   if (platform === 'win32') {
-    const q = (s: string) => s.replaceAll('"', '""');
+    const q = (s: string) => s.replace(/[\r\n]/g, '').replaceAll('"', '""');
     return [
       'Set sh = CreateObject("WScript.Shell")',
+      ...launchEnv(ctx, env).map(([k, v]) => `sh.Environment("PROCESS")("${k}") = "${q(v)}"`),
       `sh.CurrentDirectory = "${q(ctx.root)}"`,
       `sh.Run """${q(ctx.node)}"" ${NODE_ARGS.join(' ')}", 0, False`,
       ...(openBrowser ? ['WScript.Sleep 1500', `sh.Run "${ctx.scheme ?? 'http'}://localhost:${ctx.port}"`] : []),
@@ -287,6 +320,7 @@ export function launcherScript(ctx: LaunchCtx, openBrowser: boolean, platform: P
   }
   const open = platform === 'darwin' ? 'open' : 'xdg-open';
   return ['#!/bin/sh', `cd ${quoteArg(ctx.root, platform)} || exit 1`,
+    ...launchEnv(ctx, env).map(([k, v]) => `export ${k}=${quoteArg(v, platform)}`),
     `nohup ${quoteArg(ctx.node, platform)} ${NODE_ARGS.join(' ')} >/dev/null 2>&1 &`,
     ...(openBrowser ? ['sleep 2', `${open} ${ctx.scheme ?? 'http'}://localhost:${ctx.port} >/dev/null 2>&1`] : []), ''].join('\n');
 }
@@ -296,7 +330,7 @@ const xml = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 export function autostartEntry(ctx: LaunchCtx, platform: Platform = P, home = os.homedir(), env: NodeJS.ProcessEnv = process.env) {
   const pp = pathOf(platform);
   if (platform === 'win32') {
-    return { file: pp.join(env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'Devdeck.vbs'), content: launcherScript(ctx, false, platform) };
+    return { file: pp.join(env.APPDATA || '', 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'Devdeck.vbs'), content: launcherScript(ctx, false, platform, env) };
   }
   if (platform === 'darwin') {
     const log = pp.join(ctx.data, 'devdeck.log');
@@ -309,7 +343,7 @@ export function autostartEntry(ctx: LaunchCtx, platform: Platform = P, home = os
   <key>Label</key>${str('com.devdeck.app')}
   <key>ProgramArguments</key><array>${[ctx.node, ...NODE_ARGS].map(str).join('')}</array>
   <key>WorkingDirectory</key>${str(ctx.root)}
-  <key>EnvironmentVariables</key><dict><key>PATH</key>${str(searchPath)}</dict>
+  <key>EnvironmentVariables</key><dict><key>PATH</key>${str(searchPath)}${launchEnv(ctx, env).map(([k, v]) => `<key>${k}</key>${str(v)}`).join('')}</dict>
   <key>StandardOutPath</key>${str(log)}
   <key>StandardErrorPath</key>${str(log)}
   <key>RunAtLoad</key><true/>
@@ -317,7 +351,7 @@ export function autostartEntry(ctx: LaunchCtx, platform: Platform = P, home = os
 </plist>
 ` };
   }
-  const script = { file: pp.join(ctx.data, 'launch.sh'), content: launcherScript(ctx, false, platform) };
+  const script = { file: pp.join(ctx.data, 'launch.sh'), content: launcherScript(ctx, false, platform, env) };
   // Exec= is parsed by the desktop: a quoted path works unless it holds one of these.
   if (/["$`\\]/.test(script.file)) throw fail('This install path has characters that an autostart entry cannot hold.');
   return { file: pp.join(env.XDG_CONFIG_HOME || pp.join(home, '.config'), 'autostart', 'devdeck.desktop'), script, content:
@@ -347,7 +381,20 @@ export function setAutostart(on: boolean, ctx: LaunchCtx) {
 /** An existing entry written by an older Devdeck (or for another node/folder) is rewritten to the current one. */
 export function syncAutostart(ctx: LaunchCtx) {
   const e = autostartEntry(ctx);
-  try { if (readWritten(e.file) !== e.content) setAutostart(true, ctx); } catch {}
+  try {
+    // Linux keeps the command (and its environment) in a separate script: compare that one too.
+    const script = 'script' in e ? e.script : undefined;
+    if (readWritten(e.file) !== e.content || (script && readWritten(script.file) !== script.content)) setAutostart(true, ctx);
+  } catch {}
+}
+
+/** The desktop folder; Linux desktops may localize its name, which only xdg-user-dir knows. */
+function desktopDir(): string {
+  if (P === 'linux') try {
+    const dir = execFileSync('xdg-user-dir', ['DESKTOP'], { encoding: 'utf8', timeout: 3000 }).trim();
+    if (dir && path.resolve(dir) !== path.resolve(os.homedir())) return dir;
+  } catch {}
+  return path.join(process.env.XDG_DESKTOP_DIR || path.join(os.homedir(), 'Desktop'));
 }
 
 /** Desktop icon that starts Devdeck and opens it: .lnk (Windows), .command (macOS), .desktop (Linux). Returns its path. */
@@ -367,7 +414,7 @@ export function desktopShortcut(ctx: LaunchCtx): Promise<string> {
     $l.Save()
     Join-Path $desk 'Devdeck.lnk'`], { windowsHide: true }, (e, so, se) => e ? reject(new Error(se || e.message)) : resolve(so.trim())));
   }
-  const desk = path.join(process.env.XDG_DESKTOP_DIR || path.join(os.homedir(), 'Desktop'));
+  const desk = desktopDir();
   const script = launcherScript(ctx, true);
   try {
     if (P === 'darwin') {
@@ -387,6 +434,12 @@ export function desktopShortcut(ctx: LaunchCtx): Promise<string> {
 // ---------- MySQL / Apache: XAMPP (Windows, macOS, Linux) or a MySQL/MariaDB on PATH ----------
 export interface StackService { id: string; name: string; cwd: string; port: number; url: string; cmd: string; stopCmd: string; logs: string[] }
 export interface Stack { root: string | null; htdocs: string | null; mysqlBin: string | null; services: StackService[] }
+
+/** `--standalone` exists only on Windows; earlier versions saved it on macOS/Linux too, where mysqld refuses to start. */
+export function dropStandalone(services: { id: string; cmd: string }[], platform: Platform = P) {
+  if (platform === 'win32') return;
+  for (const s of services) if (s.id === 'xampp-mysql') s.cmd = s.cmd.replace(/\s+--standalone(?=\s|$)/g, '');
+}
 
 /**
  * What database/web stack is installed. `exists` and `which` are parameters so the layouts can be checked without them installed.
@@ -413,7 +466,7 @@ export function detectStack(dir?: string, platform: Platform = P, exists: (f: st
         logs: [j('mysql', 'data', 'mysql_error.log')],
       } : {
         id: 'xampp-mysql', name: 'MySQL', cwd: root, port: 3306, url: pma ? '/phpmyadmin/' : '',
-        cmd: `${quoteArg(j('bin', 'mysqld'), platform)}${exists(conf) ? ` --defaults-file=${quoteArg(conf, platform)}` : ''} --standalone`,
+        cmd: `${quoteArg(j('bin', 'mysqld'), platform)}${exists(conf) ? ` --defaults-file=${quoteArg(conf, platform)}` : ''}`,
         stopCmd: `${quoteArg(j('bin', 'mysqladmin'), platform)} -u root shutdown`,
         logs: [j('var', 'mysql', `${host}.err`)],
       });

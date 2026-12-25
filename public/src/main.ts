@@ -1,21 +1,38 @@
 // Entry point: boot, live messages from the server, and every click/keyboard action.
-import type { History, PublicConfig, ServerMsg } from '../../types.ts';
+import type { History, Project, PublicConfig, ServerMsg } from '../../types.ts';
 import { $, dataOf, esc, fmtDur, toast } from './util.ts';
 import { api, connect, send } from './net.ts';
-import { state, persist, emptyState, SERVICES, PROJECT_FILTERS, toggleFavorite, serviceUrl, type ProjectFilter } from './state.ts';
+import { state, persist, emptyState, SERVICES, PROJECT_FILTERS, toggleFavorite, serviceUrl, mergeConfig, type ProjectFilter } from './state.ts';
 import { render, drawStats } from './render.ts';
 import { addTerm, removeTerm, focusTerm, queueFit, runScript, openShell } from './terminals.ts';
 import { chartHover, pushStats } from './charts.ts';
 import { loadDb, loadDeploys, loadRequirements } from './views/pages.ts';
 import {
   applyTheme, nextTheme, crashed, toggleNotify, renderNotify, openImport, openServiceDialog, applyServiceTemplate, openLog, loadLog, stopLogFollow,
-  loadGit, gitSelect, gitRun, gitCommit, drawGit, loadEnv, saveEnv, drawEnv, openSettings, loadSettings, drawSettings,
+  loadGit, gitSelect, gitRun, gitCommit, drawGit, loadEnv, saveEnv, cancelEnv, drawEnv, openSettings, loadSettings, drawSettings,
   openPalette, filterPalette, paletteKey, runPalette, ask, initAsk, settingsGo, settingsSearchKey,
 } from './views/panels.ts';
 
 // ---------- live updates ----------
 let seenInit = false;
-const loadConfig = () => api<PublicConfig>('GET', '/api/config').then((c) => { state.config = c; render(); }).catch(() => {});
+let configFetch: Promise<void> | null = null;
+let configStale = false;
+/** Fetch the config again. A burst of calls ends in one more request, and edits still being saved stay on top. */
+const loadConfig = (): Promise<void> => {
+  configStale = true;
+  return configFetch ??= (async () => {
+    while (configStale) {
+      configStale = false;
+      try {
+        const fresh = await api<PublicConfig>('GET', '/api/config');
+        state.config = configQueue.reduce(mergeConfig, fresh);
+        render();
+        if ($<HTMLDialogElement>('#settings').open) drawSettings();
+      } catch {}
+    }
+    configFetch = null;
+  })();
+};
 function onMessage(msg: ServerMsg) {
   switch (msg.t) {
     case 'error': toast(msg.message, true); return;
@@ -32,7 +49,7 @@ function onMessage(msg: ServerMsg) {
       for (const id of [...state.terms.keys()]) if (!ids.has(id)) removeTerm(id);
       for (const t of msg.terms) {
         const cur = state.terms.get(t.id);
-        if (cur) { cur.meta = t; cur.term.reset(); cur.term.write(t.buf); } else addTerm(t, t.buf);
+        if (cur) { cur.meta = t; cur.term.reset(); cur.replay(t.buf); } else addTerm(t, t.buf);
       }
       if (seenInit) { loadConfig(); api<History>('GET', '/api/stats/history').then((h) => { state.history = h; }).catch(() => {}); }
       seenInit = true;
@@ -67,11 +84,12 @@ function onMessage(msg: ServerMsg) {
 // ---------- clicks ----------
 type Handler = (btn: HTMLElement, ids: { pid?: string; aid?: string; tid?: string; sid?: string }) => unknown;
 const go = (pid: string, page: string) => { state.active[pid] = page; persist(); render(); };
-let configQueue: Partial<PublicConfig>[] = [];
+const configQueue: Partial<PublicConfig>[] = [];
 let configSaving = false;
 const saveConfig = (patch: Partial<PublicConfig>) => {
   // Apply optimistically and serialize requests so a quick second edit cannot overwrite the first.
-  state.config = { ...state.config, ...patch };
+  // Only what changed is sent, so a stale tab cannot revert the rest.
+  state.config = mergeConfig(state.config, patch);
   render();
   configQueue.push(patch);
   return (async () => {
@@ -79,12 +97,10 @@ const saveConfig = (patch: Partial<PublicConfig>) => {
     configSaving = true;
     try {
       while (configQueue.length) {
-        configQueue.splice(0);
         try {
-          const saved = await api('PUT', '/api/config', state.config);
-          let next: PublicConfig = saved;
-          for (const queued of configQueue) next = { ...next, ...queued };
-          state.config = next;
+          const saved = await api<PublicConfig>('PUT', '/api/config', configQueue[0]);
+          configQueue.shift();
+          state.config = configQueue.reduce(mergeConfig, saved);
           render();
         } catch (err) {
           configQueue.length = 0;
@@ -95,6 +111,10 @@ const saveConfig = (patch: Partial<PublicConfig>) => {
       }
     } finally { configSaving = false; }
   })();
+};
+const saveProject = (id: string | null | undefined, change: (p: Project) => Project) => {
+  const p = state.config.projects.find((x) => x.id === id);
+  return p && saveConfig({ projects: [change(p)] });
 };
 const form = (sel: string) => $<HTMLFormElement>(sel);
 const field = (f: HTMLFormElement, name: string) => f.elements.namedItem(name) as HTMLInputElement;
@@ -128,8 +148,8 @@ const actions: Record<string, Handler> = {
   'start-all': (_, { pid }) => send({ t: 'startAll', projectId: pid! }),
   'stop-all': (_, { pid }) => send({ t: 'stopAll', projectId: pid! }),
   'free-port': (b, { tid }) => { send({ t: 'killPid', pid: Number(b.dataset.pidKill) }); setTimeout(() => send({ t: 'restart', id: tid! }), 1200); },
-  auto: (b, { pid, aid }) => saveConfig({ projects: state.config.projects.map((p) => p.id !== pid ? p : { ...p, apps: p.apps.map((a) => a.id !== aid ? a : { ...a, autostart: a.autostart === b.dataset.script ? null : b.dataset.script! }) }) }),
-  hide: (_, { pid }) => saveConfig({ projects: state.config.projects.map((p) => p.id === pid ? { ...p, hidden: !p.hidden } : p) }),
+  auto: (b, { pid, aid }) => saveProject(pid, (p) => ({ ...p, apps: p.apps.map((a) => a.id !== aid ? a : { ...a, autostart: a.autostart === b.dataset.script ? null : b.dataset.script! }) })),
+  hide: (_, { pid }) => saveProject(pid, (p) => ({ ...p, hidden: !p.hidden })),
   open: (b) => api('POST', '/api/open', { path: b.dataset.path, with: b.dataset.with }),
   'open-wt': (_, { pid }) => api('POST', '/api/open-wt', { projectId: pid }),
   view: (b) => { state.view = b.dataset.view as 'tabs' | 'grid'; persist(); render(); },
@@ -159,8 +179,9 @@ const actions: Record<string, Handler> = {
   },
   'deploy-rollback': async (b) => {
     const pid = state.selected!;
+    const id = Number(b.dataset.did);
     if (!await ask({ title: 'Roll back?', text: `Moves the branch back to the commit before this deploy, then restarts. Uncommitted changes block it, so nothing is lost. ${b.title}.`, ok: 'Roll back', danger: true })) return;
-    await api('POST', '/api/deploy/rollback', { id: Number(b.dataset.did) });
+    await api('POST', '/api/deploy/rollback', { id });
     await loadDeploys(pid, true);
   },
   'deploy-hook': async () => {
@@ -177,15 +198,19 @@ const actions: Record<string, Handler> = {
   },
   'deploy-build': async () => {
     const pid = state.selected!;
-    const r = await ask({ title: 'Build step', text: 'An npm script (for example build) that a deploy runs after the code changed, before restarting. Leave empty for none.', ok: 'Save', fields: [{ name: 'script', label: 'Script name', type: 'text', placeholder: 'build' }] });
+    const r = await ask({ title: 'Build step', text: 'An npm script (for example build) that a deploy runs after the code changed, before restarting. Leave empty for none.', ok: 'Save', fields: [{ name: 'script', label: 'Script name', type: 'text', placeholder: 'build', value: state.config.deploy.build[pid] }] });
     if (!r) return;
     state.config = await api('POST', '/api/deploy/build', { projectId: pid, script: r.script });
     render();
   },
   'deploy-notify': async () => {
-    const r = await ask({ title: 'Deploy notifications', text: 'Devdeck posts a short message to this address when a deploy ends. Slack and Discord webhook URLs work as they are. Leave empty to turn it off.', ok: 'Save', fields: [{ name: 'url', label: 'Webhook URL', type: 'text', placeholder: 'https://hooks.slack.com/...' }] });
-    if (!r) return;
-    state.config = await api('POST', '/api/deploy/notify', { url: r.url });
+    const set = state.config.deploy.notify;
+    const r = await ask({ title: 'Deploy notifications', text: `Devdeck posts a short message to this address when a deploy ends. Slack and Discord webhook URLs work as they are.${set ? ' An address is saved and is not shown again: leave the field empty to keep it.' : ''}`, ok: 'Save', fields: [
+      { name: 'url', label: 'Webhook URL', type: 'text', placeholder: 'https://hooks.slack.com/...' },
+      ...(set ? [{ name: 'clear', label: 'Turn notifications off and forget the address', type: 'checkbox' as const }] : []),
+    ] });
+    if (!r || (!r.url && !r.clear)) return;
+    state.config = await api('POST', '/api/deploy/notify', { url: r.clear ? '' : r.url });
     drawSettings();
   },
   'token-create': async () => {
@@ -196,8 +221,9 @@ const actions: Record<string, Handler> = {
     await ask({ title: 'Copy the token now', ok: 'Done', text: `It is shown only once.\n${token}\n\nStart a deploy from a script:\ncurl -X POST -H "Authorization: Bearer ${token}" -H "Content-Type: application/json" -d '{"projectId":"<project id>"}' ${location.origin}/api/deploy/start` });
   },
   'token-delete': async (b) => {
-    if (!await ask({ title: 'Delete this token?', text: `Scripts using "${b.dataset.name}" stop working right away.`, ok: 'Delete', danger: true })) return;
-    await api('POST', '/api/tokens/delete', { id: Number(b.dataset.tid) });
+    const { tid, name } = b.dataset;
+    if (!await ask({ title: 'Delete this token?', text: `Scripts using "${name}" stop working right away.`, ok: 'Delete', danger: true })) return;
+    await api('POST', '/api/tokens/delete', { id: Number(tid) });
     await loadSettings();
   },
   'req-skip': async (b, { pid }) => {
@@ -210,12 +236,13 @@ const actions: Record<string, Handler> = {
   'project-remove': async (b, { pid }) => {
     const p = state.config.projects.find((x) => x.id === pid);
     if (!p) return;
+    const inSettings = b.closest('#settings');
     if (!confirm(`Remove "${p.name}" from Devdeck?\n\nNo files are deleted from disk. Its running terminals are stopped.\nYou can bring it back from Settings > Projects.`)) return;
     await api('POST', '/api/projects/remove', { id: pid });
     state.config = await api('GET', '/api/config');
     if (state.selected === pid) { state.selected = null; persist(); }
     render();
-    if (b.closest('#settings')) drawSettings();
+    if (inSettings) drawSettings();
     toast(`"${p.name}" removed from the list. Files on disk are untouched; restore it in Settings.`);
   },
   'project-restore': async (b) => {
@@ -275,20 +302,31 @@ const actions: Record<string, Handler> = {
   'db-folder': () => api('POST', '/api/db/open-folder'),
   'db-backup': (b) => dbAction(`Backing up ${b.dataset.db}`, '/api/db/backup', { name: b.dataset.db }, (r) => toast(`Saved ${r.file}`)),
   'db-restore': async (b) => {
-    if (await ask({ title: `Restore ${b.dataset.db}?`, text: `From ${b.dataset.file}. The current database is backed up automatically first, so this can be undone.`, ok: 'Restore', danger: true })) {
-      return dbAction(`Restoring ${b.dataset.db}`, '/api/db/restore', { file: b.dataset.file }, (r) => toast(r.safety ? `Restored. Previous state saved as ${r.safety}` : 'Restored.'));
+    const { db, file } = b.dataset;
+    if (await ask({ title: `Restore ${db}?`, text: `From ${file}. The current database is backed up automatically first, so this can be undone.`, ok: 'Restore', danger: true })) {
+      return dbAction(`Restoring ${db}`, '/api/db/restore', { file }, (r) => toast(r.safety ? `Restored. Previous state saved as ${r.safety}` : 'Restored.'));
     }
   },
   'db-delete': async (b) => {
-    if (await ask({ title: 'Delete this backup?', text: `${b.dataset.file} is removed from disk. This cannot be undone.`, ok: 'Delete', danger: true })) return dbAction('Deleting', '/api/db/delete-backup', { file: b.dataset.file });
+    const { file } = b.dataset;
+    if (await ask({ title: 'Delete this backup?', text: `${file} is removed from disk. This cannot be undone.`, ok: 'Delete', danger: true })) return dbAction('Deleting', '/api/db/delete-backup', { file });
   },
   'db-creds': async () => {
+    const user = state.config.mysql?.user || 'root';
+    const set = !!state.config.mysql?.hasPassword;
     const r = await ask({ title: 'MySQL credentials', text: 'Used for listing, backups and restores. Stored in data/, never sent to the browser.', ok: 'Save', fields: [
-      { name: 'user', label: 'User', value: state.config.mysql?.user || 'root' },
-      { name: 'password', label: 'Password', type: 'password', hint: "Leave empty for XAMPP's default root account." },
+      { name: 'user', label: 'User', value: user },
+      { name: 'password', label: 'Password', type: 'password', hint: set ? 'A password is saved. Leave empty to keep it.' : "Leave empty for XAMPP's default root account." },
+      ...(set ? [{ name: 'clear', label: 'Remove the saved password', type: 'checkbox' as const }] : []),
     ] });
     if (!r) return;
-    await api('POST', '/api/db/credentials', r);
+    if (set && !r.password && !r.clear) {
+      // The server replaces both at once, so keeping the password means sending nothing.
+      if ((r.user.trim() || 'root') !== user) toast('To change the user, type the password too, or tick "Remove the saved password".', true);
+      return;
+    }
+    await api('POST', '/api/db/credentials', { user: r.user, password: r.clear ? '' : r.password });
+    state.config.mysql = { user: r.user.trim() || 'root', hasPassword: !r.clear && !!r.password };
     toast('MySQL credentials saved.');
     loadDb(true);
   },
@@ -308,7 +346,7 @@ const actions: Record<string, Handler> = {
   'env-file': (b) => { state.envView!.file = b.dataset.file!; state.envView!.editing = false; loadEnv(); },
   'env-reveal': () => { state.envView!.reveal = !state.envView!.reveal; drawEnv(); },
   'env-edit': () => { state.envView!.editing = true; drawEnv(); $('#env-text').focus(); },
-  'env-cancel': () => { state.envView!.editing = false; drawEnv(); },
+  'env-cancel': () => cancelEnv(),
   'env-save': () => saveEnv(),
   // settings + accounts
   settings: () => openSettings(),
@@ -337,24 +375,27 @@ const actions: Record<string, Handler> = {
     await loadSettings();
   },
   'user-delete': async (b) => {
-    if (!await ask({ title: `Delete ${b.dataset.name}?`, text: 'The account is removed and every device it signed in on is signed out.', ok: 'Delete account', danger: true })) return;
-    await api('POST', '/api/users/delete', { id: b.dataset.uid });
+    const { uid, name } = b.dataset;
+    if (!await ask({ title: `Delete ${name}?`, text: 'The account is removed and every device it signed in on is signed out.', ok: 'Delete account', danger: true })) return;
+    await api('POST', '/api/users/delete', { id: uid });
     await loadSettings();
   },
   'user-password': async (b) => {
-    const own = Number(b.dataset.uid) === state.me.userId;
-    const r = await ask({ title: `New password for ${b.dataset.name}`, text: 'Every device signed in with this account is signed out.', ok: 'Change password', fields: [
+    const { uid, name } = b.dataset;
+    const own = Number(uid) === state.me.userId;
+    const r = await ask({ title: `New password for ${name}`, text: 'Every device signed in with this account is signed out.', ok: 'Change password', fields: [
       ...(own ? [{ name: 'current', label: 'Current password', type: 'password' as const }] : []),
       { name: 'password', label: 'New password', type: 'password', min: 8, hint: 'At least 8 characters.' },
     ] });
     if (!r) return;
-    await api('POST', '/api/users/password', { id: b.dataset.uid, password: r.password, current: r.current });
+    await api('POST', '/api/users/password', { id: uid, password: r.password, current: r.current });
     toast('Password changed.');
     if (own) location.href = '/login.html'; else await loadSettings();
   },
   'mfa-start': async (b) => {
-    const r = await api('POST', '/api/users/mfa/start', { id: b.dataset.uid });
-    state.settings.mfa = { uid: b.dataset.uid!, name: b.dataset.name!, ...r };
+    const { uid, name } = b.dataset;
+    const r = await api('POST', '/api/users/mfa/start', { id: uid });
+    state.settings.mfa = { uid: uid!, name: name!, ...r };
     drawSettings();
     $('#mfa-code').focus();
   },
@@ -366,14 +407,15 @@ const actions: Record<string, Handler> = {
   },
   'mfa-cancel': () => { state.settings.mfa = null; drawSettings(); },
   'mfa-disable': async (b) => {
+    const { uid, name } = b.dataset;
     const r = await ask(state.me.local
-      ? { title: `Turn off two-factor for ${b.dataset.name}?`, text: 'Signing in will only need the password.', ok: 'Turn off', danger: true }
+      ? { title: `Turn off two-factor for ${name}?`, text: 'Signing in will only need the password.', ok: 'Turn off', danger: true }
       : { title: 'Turn off two-factor', text: 'Enter a current code from your authenticator app.', ok: 'Turn off', danger: true, fields: [{ name: 'code', label: 'Code', numeric: true, placeholder: '123456' }] });
     if (!r) return;
-    await api('POST', '/api/users/mfa/disable', { id: b.dataset.uid, code: r.code || '' });
+    await api('POST', '/api/users/mfa/disable', { id: uid, code: r.code || '' });
     await loadSettings();
   },
-  'session-revoke': async (b) => { await api('POST', '/api/sessions/revoke', { id: b.dataset.sid }); if (b.dataset.current) location.href = '/login.html'; else await loadSettings(); },
+  'session-revoke': async (b) => { const { sid, current } = b.dataset; await api('POST', '/api/sessions/revoke', { id: sid }); if (current) location.href = '/login.html'; else await loadSettings(); },
 };
 
 document.addEventListener('click', async (e) => {
@@ -392,7 +434,7 @@ document.addEventListener('change', async (e) => {
   const el = e.target as HTMLInputElement;
   if (el.dataset.projAuto !== undefined) {
     const script = (el as unknown as HTMLSelectElement).value || null;
-    await saveConfig({ projects: state.config.projects.map((p) => p.id !== state.selected ? p : { ...p, apps: p.apps.map((a) => a.id === el.dataset.projAuto ? { ...a, autostart: script } : a) }) });
+    await saveProject(state.selected, (p) => ({ ...p, apps: p.apps.map((a) => a.id === el.dataset.projAuto ? { ...a, autostart: script } : a) }));
     return;
   }
   if (el.dataset.projSetting || el.dataset.projService) {
@@ -401,7 +443,7 @@ document.addEventListener('change', async (e) => {
     const svc = el.dataset.projService;
     const patch = el.dataset.projSetting ? { [el.dataset.projSetting]: el.checked }
       : { services: el.checked ? [...new Set([...(p.services || []), svc!])] : (p.services || []).filter((id) => id !== svc) };
-    await saveConfig({ projects: state.config.projects.map((x) => x.id === p.id ? { ...x, ...patch } : x) });
+    await saveProject(p.id, (x) => ({ ...x, ...patch }));
     loadRequirements(p.id, true);
     return;
   }
@@ -443,9 +485,13 @@ form('#import-form').addEventListener('submit', async (e) => {
   } catch (err) { $('#import-error').textContent = (err as Error).message; }
 });
 $('#svc-template').addEventListener('change', (e) => applyServiceTemplate((e.target as HTMLSelectElement).value));
+let serviceSaving = false;
 form('#service-form').addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (serviceSaving) return; // a second click (or Enter) would create the service twice
   const f = e.target as HTMLFormElement;
+  const submit = f.querySelector<HTMLButtonElement>('[type=submit]')!;
+  serviceSaving = submit.disabled = true;
   try {
     state.config = await api('POST', '/api/services', { ...Object.fromEntries(new FormData(f)), autostart: field(f, 'autostart').checked });
     $<HTMLDialogElement>('#service-dialog').close();
@@ -453,6 +499,7 @@ form('#service-form').addEventListener('submit', async (e) => {
     persist();
     render();
   } catch (err) { $('#service-error').textContent = (err as Error).message; }
+  finally { serviceSaving = submit.disabled = false; }
 });
 $('#log-dialog').addEventListener('close', stopLogFollow);
 initAsk();

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { createAuth, parseCookies, totp, type LoginResult } from '../auth.ts';
 
 const password = 'test-password-123';
@@ -95,4 +96,31 @@ test('session revocation is scoped to its user and logout invalidates the token'
   assert.ok(auth.session(req));
   auth.logout(session.tokenHash);
   assert.equal(auth.session(req), null);
+});
+
+test('an invalid MFA ticket counts as a failed attempt', () => {
+  const { auth } = account();
+  for (let i = 0; i < 8; i++) auth.loginMfa('127.0.0.1', 'made-up', '000000');
+  assert.equal((auth.loginMfa('127.0.0.1', 'made-up', '000000') as { status: number }).status, 429);
+});
+
+test('npm run reset works on DEVDECK_DATA_DIR and deletes the API tokens', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-reset-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const file = path.join(dir, 'devdeck.db');
+  const user = `reset-${process.pid}`; // cannot match a real account should the data folder be ignored
+  const auth = createAuth({ file });
+  auth.createUser(user, password);
+  const uid = auth.users()[0].id;
+  const token = auth.createToken(uid, 'ci');
+  auth.changePassword(uid, password, password);
+  assert.ok(auth.tokenSession(`Bearer ${token}`), 'an ordinary password change keeps tokens');
+  auth.close();
+  const out = execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'auth.ts', '--reset', user, 'replacement-password'],
+    { cwd: path.resolve(import.meta.dirname, '..'), env: { ...process.env, DEVDECK_DATA_DIR: dir }, encoding: 'utf8' });
+  assert.match(out, /API tokens deleted/);
+  const after = createAuth({ file });
+  t.after(() => after.close());
+  assert.equal(after.tokenSession(`Bearer ${token}`), null);
+  assert.ok('token' in after.login('127.0.0.1', user, 'replacement-password'));
 });

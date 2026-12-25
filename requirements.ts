@@ -18,7 +18,7 @@ export function nodeSatisfies(spec: string, version = process.versions.node): bo
   if (!parts.length) return null;
   let unknown = false;
   for (const part of parts) {
-    const conds = part.split(/\s+/).filter(Boolean);
+    const conds = part.replace(/([<>=~^])\s+/g, '$1').split(/\s+/).filter(Boolean); // ">= 18" is one condition
     let ok = true, understood = true;
     for (const c of conds) {
       const m = c.match(/^(>=|>|<=|<|\^|~|=)?v?(\d+|x|\*)(?:\.(\d+|x|\*))?(?:\.(\d+|x|\*))?$/i);

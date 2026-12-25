@@ -187,7 +187,7 @@ export function createAuth({ file }: { file: string }) {
       const keys = [ipKey(ip)];
       const lock = locked(...keys);
       if (lock) return { error: lock, status: 429 };
-      if (!t || !u || t.ip !== ip || Date.now() - t.at > MFA_TICKET_MS) { tickets.delete(String(ticket)); return { error: 'Login expired. Start again.', status: 401 }; }
+      if (!t || !u || t.ip !== ip || Date.now() - t.at > MFA_TICKET_MS) { tickets.delete(String(ticket)); failed(...keys); return { error: 'Login expired. Start again.', status: 401 }; }
       if (!u.totp_enabled || !codeOk(u, code)) { failed(...keys); return { error: 'Wrong code.', status: 401 }; }
       tickets.delete(String(ticket));
       return newSession(u, ip, agent);
@@ -202,6 +202,7 @@ export function createAuth({ file }: { file: string }) {
     },
     tokens: (userId: number) => db.prepare('SELECT id, name, created_at, last_used FROM tokens WHERE user_id = ? ORDER BY id DESC').all(userId) as unknown as { id: number; name: string; created_at: number; last_used: number | null }[],
     deleteToken: (userId: number, id: number) => { db.prepare('DELETE FROM tokens WHERE id = ? AND user_id = ?').run(id, userId); },
+    deleteTokens: (userId: number) => { db.prepare('DELETE FROM tokens WHERE user_id = ?').run(userId); },
     /** The user behind an `Authorization: Bearer ddt_...` header, or null. */
     tokenSession(header: unknown): Session | null {
       const m = /^Bearer (ddt_[0-9a-f]{48})$/.exec(typeof header === 'string' ? header : '');
@@ -276,7 +277,7 @@ export type Auth = ReturnType<typeof createAuth>;
 // Locked out (lost phone, forgot password)? On the host PC:  npm run reset -- <user> <new password>
 if (process.argv[1]?.endsWith('auth.ts') && process.argv[2] === '--reset') {
   const [user, password] = process.argv.slice(3);
-  const a = createAuth({ file: path.join(import.meta.dirname, 'data', 'devdeck.db') });
+  const a = createAuth({ file: path.join(path.resolve(process.env.DEVDECK_DATA_DIR || path.join(import.meta.dirname, 'data')), 'devdeck.db') });
   const u = a.users().find((x) => x.username.toLowerCase() === String(user).toLowerCase());
   if (!u || !password) {
     console.log(u ? 'Usage: npm run reset -- <user> <new password>' : `No user "${user}". Users: ${a.users().map((x) => x.username).join(', ') || 'none'}`);
@@ -284,7 +285,8 @@ if (process.argv[1]?.endsWith('auth.ts') && process.argv[2] === '--reset') {
   }
   a.setPassword(u.id, password);
   a.disableMfa(u.id);
-  console.log(`Password for ${u.username} changed, MFA turned off, all devices signed out.`);
+  a.deleteTokens(u.id); // a reset may follow a break-in: nothing that signs in as this user survives
+  console.log(`Password for ${u.username} changed, MFA turned off, all devices signed out, API tokens deleted.`);
 }
 
 if (process.argv[1]?.endsWith('auth.ts') && process.argv.includes('--test')) {

@@ -5,6 +5,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
+import { pipeline } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
 import QRCode from 'qrcode';
 import { scanProject, pathKey } from './scan.ts';
@@ -75,9 +76,10 @@ const redirect = (res: ServerResponse, to: string) => { res.writeHead(302, { loc
 
 // Host must be a name of this PC: blocks DNS rebinding. LAN IPs are re-read so DHCP changes just work.
 const hostOk = (host = '') => {
-  const i = host.lastIndexOf(':');
-  if (i < 0 || host.slice(i + 1) !== String(PORT)) return false;
-  const name = host.slice(0, i).toLowerCase();
+  const [, rawName = '', port] = host.match(/^(\[[^\]]*\]|[^:]*)(?::(.*))?$/) || [];
+  // Browsers leave the scheme's default port out of Host.
+  if ((port ?? (SCHEME === 'https' ? '443' : '80')) !== String(PORT)) return false;
+  const name = rawName.toLowerCase();
   return name === 'localhost' || name === '127.0.0.1' || name === '[::1]' || name === os.hostname().toLowerCase() || lanAddresses().includes(name);
 };
 // A local reverse proxy makes remote clients look like loopback; forwarding headers mean the request is not local.
@@ -192,6 +194,11 @@ const LAUNCH: LaunchCtx = { node: process.execPath, root: ROOT, data: DATA, port
 // An existing entry from an older Devdeck (or another node/folder) is rewritten to the current one.
 if (process.env.DEVDECK_AUTOSTART !== '0') syncAutostart(LAUNCH);
 
+// ---------- telling the other tabs ----------
+// Every browser fetches the config again, but only when what it would get has changed.
+const configSnapshot = () => JSON.stringify(publicConfig());
+const announceConfig = (before: string) => { if (configSnapshot() !== before) broadcast({ t: 'config' }); };
+
 // ---------- databases ----------
 const db = createDb({ dir: path.join(DATA, 'backups'), bin: () => MYSQL_BIN, creds: () => config.mysql });
 
@@ -208,8 +215,8 @@ const deploys = createDeploys({
   file: path.join(DATA, 'devdeck.db'),
   project: (id) => config.projects.find((p) => p.id === id),
   backup: async (name) => config.backup?.beforePull === false ? 'off in settings' : (await db.backup(name, '-pre-pull')).file,
-  // The new code may bring other scripts, apps or dependencies: rescan first.
-  restart: (id) => { rescan(); broadcast({ t: 'config' }); return restartProject(id); },
+  rescan: () => { const before = configSnapshot(); rescan(); announceConfig(before); },
+  restart: restartProject,
   notify: notifyDeploy,
   changed: (projectId) => broadcast({ t: 'deploy', projectId }),
   buildScript: (id) => config.deploy?.build?.[id],
@@ -263,7 +270,8 @@ async function refreshGit() {
         next[p.id] = { branch: s.branch, upstream: s.upstream, ahead: s.ahead, behind: s.behind, changed: s.files.length };
       } catch {}
     }));
-    if (branchChanged) save(); // webhooks compare against the live branch
+    // webhooks compare against the live branch. Caught: a failing write must not kill the server.
+    if (branchChanged) try { save(); } catch (e) { console.error('git summary: config not saved:', (e as Error).message); }
     if (JSON.stringify(next) !== JSON.stringify(gitSummary)) { gitSummary = next; broadcast({ t: 'git', git: gitSummary }); }
   } finally { gitBusy = false; }
 }
@@ -295,7 +303,7 @@ const api: Record<string, Route> = {
       if (n.apps !== undefined && !Array.isArray(n.apps)) throw fail('Invalid apps');
       const apps = new Map((n.apps || []).filter((a) => a && typeof a === 'object').map((a) => [a.id, a]));
       return {
-        ...p, name: String(n.name || p.name).slice(0, 80), hidden: !!n.hidden,
+        ...p, name: String(n.name || p.name).slice(0, 80), hidden: n.hidden === undefined ? p.hidden : !!n.hidden,
         services: Array.isArray(n.services) ? n.services.filter((id) => config.services.some((s) => s.id === id)) : p.services,
         bootStart: n.bootStart === undefined ? p.bootStart : !!n.bootStart,
         apps: p.apps.map((a) => {
@@ -520,7 +528,7 @@ const api: Record<string, Route> = {
       catch (e) { note = `DB backup skipped (${(e as Error).message}); pull continues without it\n`; }
     }
     const out = note + await git.remote(repoOf(projectId), str(action));
-    if (action === 'pull') { rescan(); broadcast({ t: 'config' }); } // package.json may have changed
+    if (action === 'pull') rescan(); // package.json may have changed
     refreshGit();
     return { output: out };
   },
@@ -627,8 +635,9 @@ function proxyPma(req: IncomingMessage, res: ServerResponse) {
     const h = { ...r.headers };
     if (h.location) h.location = h.location.replace(/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/, '');
     res.writeHead(r.statusCode || 502, h);
-    r.pipe(res);
+    pipeline(r, res, () => {}); // a response cut midway ends the browser's request too
   });
+  res.on('close', () => { if (!res.writableFinished) up.destroy(); }); // the browser gave up
   up.on('error', () => { if (!res.headersSent) send(res, 502, 'phpMyAdmin is not running. Start "phpMyAdmin" and "MySQL" in Devdeck > Services.'); });
   req.pipe(up);
 }
@@ -639,7 +648,9 @@ async function webhook(req: IncomingMessage, res: ServerResponse) {
   const id = decodeURIComponent((req.url || '').slice('/hooks/deploy/'.length).split('?')[0]);
   const raw = await readRaw(req);
   if (!deploys.verify(id, raw, req.headers['x-hub-signature-256'])) return send(res, 401, { error: 'Bad signature' });
-  if (req.headers['x-github-event'] === 'ping') return send(res, 200, { ok: true, pong: true });
+  const event = req.headers['x-github-event'];
+  if (event === 'ping') return send(res, 200, { ok: true, pong: true });
+  if (event && event !== 'push') return send(res, 200, { ok: true, skipped: `${event} event` });
   const body = parseObject(raw);
   const proj = config.projects.find((p) => p.id === id);
   if (!proj) return send(res, 401, { error: 'Bad signature' });
@@ -693,7 +704,10 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
     const body = await readBody(req);
     const agent = req.headers['user-agent'];
     const r = pathname === '/api/login' ? auth.login(ip, body.user, body.password, agent) : auth.loginMfa(ip, body.ticket, body.code, agent);
-    if ('error' in r) { audit.record(str(body.user) || '?', ip, `${key} failed`, r.error); return send(res, r.status, { error: r.error }); }
+    if ('error' in r) {
+      if (r.status !== 429) audit.record(str(body.user) || '?', ip, `${key} failed`, r.error); // a locked-out flood must not push real entries out
+      return send(res, r.status, { error: r.error });
+    }
     if ('mfa' in r) return send(res, 200, { mfa: true, ticket: r.ticket });
     res.setHeader('set-cookie', auth.cookie(r.token, undefined, isSecure(req)));
     audit.record(auth.session({ headers: { cookie: `dd_session=${r.token}` } })!.user, ip, key);
@@ -728,11 +742,13 @@ async function onRequest(req: IncomingMessage, res: ServerResponse) {
     const body = req.method === 'GET' ? {} : await readBody(req);
     const who = viaToken ? `${session.user} (token)` : session.user;
     const logged = req.method !== 'GET' && !READS.has(key);
+    const before = logged ? configSnapshot() : '';
     let out;
     try { out = await route(body, { local, session }); }
     catch (e) { if (logged) audit.record(who, ip, `${key} failed`, `${describe(body)} ${(e as Error).message}`.trim()); throw e; }
     if (logged) audit.record(who, ip, key, describe(body));
     disconnectRevokedSessions();
+    if (logged) announceConfig(before);
     send(res, 200, out === config ? publicConfig() : out);
   } catch (e) {
     send(res, (e as HttpError).status || 500, { error: (e as Error).message });
@@ -810,4 +826,7 @@ server.on('error', (e: NodeJS.ErrnoException) => {
   if (e.code === 'EADDRINUSE') { console.log(`Devdeck is already running: ${SCHEME}://localhost:${PORT}`); process.exit(0); }
   throw e;
 });
-server.listen(PORT, HOST, () => console.log(`Devdeck: ${SCHEME}://localhost:${PORT}  (network: ${lanAddresses().map((a) => `${SCHEME}://${a}:${PORT}`).join(', ')})`));
+server.listen(PORT, HOST, () => {
+  deploys.recover(); // only now: a second Devdeck exits on EADDRINUSE and must not touch the first one's deploys
+  console.log(`Devdeck: ${SCHEME}://localhost:${PORT}  (network: ${lanAddresses().map((a) => `${SCHEME}://${a}:${PORT}`).join(', ')})`);
+});

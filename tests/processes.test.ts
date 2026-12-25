@@ -22,8 +22,11 @@ function fakes(t: TestContext, reply: (file: string, args: string[]) => [Error |
   const spawns: string[][] = [];
   const execs: string[][] = [];
   const exits: ((event: { exitCode: number }) => void)[] = [];
+  const datas: ((data: string) => void)[] = [];
+  const envs: (NodeJS.ProcessEnv | undefined)[] = [];
   t.mock.method(childProcess, 'execFile', (file: string, args: string[], ...rest: unknown[]) => {
     execs.push([file, ...args]);
+    envs.push((rest[0] as { env?: NodeJS.ProcessEnv } | undefined)?.env);
     const cb = rest.at(-1);
     if (typeof cb === 'function') { const [e, so, se] = reply(file, args); queueMicrotask(() => cb(e, so, se || '')); }
     return {};
@@ -31,7 +34,7 @@ function fakes(t: TestContext, reply: (file: string, args: string[]) => [Error |
   syncBuiltinESMExports();
   t.mock.method(pty, 'spawn', (_file: string, args: string[]) => {
     spawns.push(args);
-    return { pid: 1, onData: () => {}, onExit: (cb: (event: { exitCode: number }) => void) => exits.push(cb), write: () => {}, resize: () => {} };
+    return { pid: 1, onData: (cb: (data: string) => void) => datas.push(cb), onExit: (cb: (event: { exitCode: number }) => void) => exits.push(cb), write: () => {}, resize: () => {} };
   });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-app-'));
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ scripts: { dev: 'x' }, dependencies: { dep: '1' } }));
@@ -40,7 +43,7 @@ function fakes(t: TestContext, reply: (file: string, args: string[]) => [Error |
     terms.clear(); Object.assign(config, original); fs.rmSync(dir, { recursive: true, force: true });
     t.mock.restoreAll(); syncBuiltinESMExports();
   });
-  return { spawns, execs, exits, dir };
+  return { spawns, execs, exits, datas, envs, dir };
 }
 const svcOf = (patch: Partial<Service>): Service => ({ id: 'fixture', name: 'Fixture', cmd: 'svc-cmd', stopCmd: '', cwd: '', port: null, logs: [], url: '', autostart: false, ...patch });
 const projectOf = (dir: string, install: 'ok' | 'missing', services: string[] = []) =>
@@ -176,4 +179,123 @@ test('Windows Terminal args escape ";" in names and paths so a project cannot ad
   config.projects = [{ id: 'p', name: 'P', apps: [{ id: 'a', name: 'x;new-tab evil', path: 'C:\\w;y', pm: 'npm', autostart: 'dev' }] } as never];
   assert.equal(openWt('p'), true);
   assert.ok(args.every((x, i) => x === ';' || i === 0 || !/(^|[^\\]);/.test(x)), args.join(' | '));
+});
+
+test('a start during a stop runs after it, a later stop cancels it; the MySQL password travels in the environment', async (t) => {
+  const { spawns, execs, exits, envs } = fakes(t);
+  const mysql = config.mysql;
+  t.after(() => { config.mysql = mysql; });
+  config.mysql = { user: 'root', password: 's3cret' };
+  config.services = [svcOf({ id: 'xampp-mysql', stopCmd: 'stop-it' })];
+  startService('xampp-mysql');
+  await handle({ t: 'stopService', serviceId: 'xampp-mysql' });
+  assert.equal(envs.at(-1)?.MYSQL_PWD, 's3cret');
+  assert.ok(!execs.flat().join(' ').includes('s3cret'));
+  startService('xampp-mysql');
+  assert.equal(spawns.length, 1);
+  exits[0]({ exitCode: 0 });
+  assert.equal(spawns.length, 2);
+  await handle({ t: 'stopService', serviceId: 'xampp-mysql' });
+  startService('xampp-mysql');
+  await handle({ t: 'stopService', serviceId: 'xampp-mysql' });
+  exits[1]({ exitCode: 0 });
+  assert.equal(spawns.length, 2);
+
+  config.services = [svcOf({ stopCmd: 'stop-it' })];
+  startService('fixture');
+  await handle({ t: 'stopService', serviceId: 'fixture' });
+  assert.equal(envs.at(-1), undefined, 'only MySQL gets the password');
+});
+
+test('Start all waits out a service that is still stopping and starts it again', { skip: process.platform !== 'linux' }, async (t) => {
+  const { spawns, exits, dir } = fakes(t, (file) => [null, file === 'ss' ? 'LISTEN 0 1 127.0.0.1:5998 0.0.0.0:*' : '']);
+  config.services = [svcOf({ port: 5998, stopCmd: 'stop-it' })];
+  config.projects = [projectOf(dir, 'ok', ['fixture'])];
+  startService('fixture');
+  await handle({ t: 'stopService', serviceId: 'fixture' });
+  setTimeout(() => exits[0]({ exitCode: 0 }), 100);
+  await handle({ t: 'startAll', projectId: 'p' });
+  assert.equal(spawns.length, 3, 'service, service again, script');
+});
+
+test('Start all during a running install still starts the script afterwards', async (t) => {
+  const { spawns, exits, dir } = fakes(t);
+  config.services = [];
+  config.projects = [projectOf(dir, 'missing')];
+  await handle({ t: 'install', appId: 'a' });
+  await handle({ t: 'startAll', projectId: 'p' });
+  assert.equal(spawns.length, 1);
+  fs.mkdirSync(path.join(dir, 'node_modules', 'dep'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'node_modules', 'dep', 'package.json'), '{}');
+  exits[0]({ exitCode: 0 });
+  assert.equal(spawns.length, 2);
+  assert.match(spawns[1].at(-1)!, /run .*dev/);
+});
+
+test('a port split across output chunks is recorded whole', (t) => {
+  const { datas } = fakes(t);
+  config.services = [svcOf({})];
+  startService('fixture');
+  const rec = [...terms.values()][0];
+  datas[0]('Local: http://localhost:51');
+  assert.equal(rec.port, 51, 'nothing follows yet');
+  datas[0]('73\x1b[');
+  datas[0]('22m/\n');
+  assert.equal(rec.port, 5173);
+  datas[0]('http://localhost:9999/\nError: listen EADDRINUSE :::30');
+  datas[0]('00\n');
+  assert.deepEqual([rec.port, rec.conflict], [5173, 3000]);
+});
+
+test('freeing a port tolerates the jitter of ps start times but refuses a different process', { skip: process.platform !== 'linux' }, async (t) => {
+  let pid = 0, etime = '';
+  fakes(t, (file) => [null, file === 'ss' ? `LISTEN 0 1 127.0.0.1:5997 0.0.0.0:* users:(("node",pid=${pid},fd=3))` : file === 'ps' ? `${pid} ${etime} node` : '']);
+  config.services = [svcOf({ port: 5997 })];
+  const start = () => {
+    const child = childProcess.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    t.after(() => child.kill('SIGKILL'));
+    return { child, gone: new Promise((r) => child.on('exit', (_c, signal) => r(signal))) };
+  };
+  const free = async () => { const errors: string[] = []; await handle({ t: 'killPid', pid }, (e) => errors.push(e)); return errors; };
+
+  const other = start();
+  pid = other.child.pid!; etime = '10:00';
+  await processes.checkHealth();
+  etime = '00:05'; // a younger process now holds the PID
+  assert.match((await free())[0], /could not be verified/);
+  assert.equal(other.child.signalCode, null);
+
+  const same = start();
+  pid = same.child.pid!; etime = '00:10';
+  await processes.checkHealth();
+  etime = '00:11';
+  assert.deepEqual(await free(), []);
+  assert.equal(await same.gone, 'SIGTERM');
+});
+
+test('shutdown sends SIGTERM to every tree, waits once, then kills what is left', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-kill-'));
+  const services = config.services;
+  const file = (name: string) => path.join(dir, name);
+  fs.writeFileSync(file('app.cjs'), `const fs = require('fs'), [name, stubborn] = process.argv.slice(2);
+    process.on('SIGHUP', () => {});
+    process.on('SIGTERM', () => { fs.writeFileSync(__dirname + '/' + name + '.term', ''); if (!stubborn) process.exit(0); });
+    fs.writeFileSync(__dirname + '/' + name + '.pid', String(process.pid));
+    setInterval(() => {}, 1000);`);
+  const names = ['polite', 'stubborn'];
+  const pids = () => names.map((n) => Number(fs.readFileSync(file(`${n}.pid`), 'utf8')));
+  t.after(() => {
+    try { for (const pid of pids()) try { process.kill(pid, 'SIGKILL'); } catch {} } catch {}
+    config.services = services; terms.clear(); fs.rmSync(dir, { recursive: true, force: true });
+  });
+  config.services = names.map((n) => svcOf({ id: n, cmd: `'${process.execPath}' '${file('app.cjs')}' ${n} ${n === 'stubborn' ? '1' : ''}` }));
+  for (const n of names) startService(n);
+  for (let i = 0; i < 200 && !names.every((n) => fs.existsSync(file(`${n}.pid`))); i++) await new Promise((r) => setTimeout(r, 50));
+  const running = pids();
+  const started = Date.now();
+  processes.killAll();
+  assert.ok(Date.now() - started < 8000);
+  for (const n of names) assert.ok(fs.existsSync(file(`${n}.term`)), `${n} got SIGTERM`);
+  await new Promise((r) => setTimeout(r, 300));
+  for (const pid of running) assert.throws(() => process.kill(pid, 0), `${pid} is gone`);
 });

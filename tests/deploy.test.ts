@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { createDeploys } from '../deploy.ts';
 import type { Deployment, Project } from '../types.ts';
 
@@ -17,7 +18,7 @@ const roots: string[] = [];
 // Best effort: Windows keeps the open SQLite file locked until the process ends.
 after(() => { for (const r of roots) try { fs.rmSync(r, { recursive: true, force: true, maxRetries: 3 }); } catch {} });
 
-function setup(build?: string, restart = async () => 'Restarted.') {
+function setup(build?: string, restart = async () => 'Restarted.', rescan: (p: Project) => Project | undefined = (p) => p) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-deploy-'));
   roots.push(root);
   const origin = path.join(root, 'origin.git'), live = path.join(root, 'live'), dev = path.join(root, 'dev');
@@ -28,15 +29,25 @@ function setup(build?: string, restart = async () => 'Restarted.') {
   g(dev, 'add', '-A'); g(dev, 'commit', '-m', 'one'); g(dev, 'push', 'origin', 'HEAD:main');
   g(root, 'clone', origin, live);
   const project = { id: live, name: 'live', path: live, branch: 'main', apps: [{ id: 'a', name: 'app', path: live, pm: 'npm', scripts: ['build'] }], db: null } as unknown as Project;
+  let scanned: Project | undefined = project;
   const ended: Deployment[] = [];
   const secrets: Record<string, string> = {};
   const deploys = createDeploys({
-    file: path.join(root, 'd.db'), project: (id) => (id === live ? project : undefined),
+    file: path.join(root, 'd.db'), project: (id) => (id === live ? scanned : undefined), rescan: () => { scanned = rescan(project); },
     buildScript: () => build, backup: async () => 'x.sql', restart, notify: (d) => ended.push(d), changed: () => {},
     secrets: () => secrets, saveSecrets: () => {},
   });
   const done = async (id: number) => { for (let i = 0; i < 600 && deploys.get(id)!.status === 'running'; i++) await new Promise((r) => setTimeout(r, 50)); return deploys.get(id)!; };
-  return { root, live, dev, deploys, ended, done };
+  const deploy = async () => done((await deploys.start(live, 'manual')).id);
+  /** Commit files in the other clone and push them, as a colleague would. */
+  const push = (files: Record<string, string>) => {
+    for (const [name, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(dev, name)), { recursive: true });
+      fs.writeFileSync(path.join(dev, name), text);
+    }
+    g(dev, 'add', '-A'); g(dev, 'commit', '-m', Object.keys(files).join(' ')); g(dev, 'push', 'origin', 'HEAD:main');
+  };
+  return { root, live, dev, deploys, ended, done, deploy, push };
 }
 
 test('deploy pulls new commits, rollback returns to the previous one, a dirty tree blocks it', async () => {
@@ -117,7 +128,6 @@ test('after a failed build the next deploy retries it, until one succeeds', asyn
     assert.match(bad.log, /npm run build failed/);
   }
   // Rolling back to the last good commit must still install and build, although it equals the retry baseline.
-  g(live, 'clean', '-fdq'); // the package-lock.json npm just wrote would block the rollback
   const [, first] = deploys.list(live);
   assert.equal(first.from, good);
   const back = await done((await deploys.rollback(first.id)).id);
@@ -161,4 +171,123 @@ test('webhooks during a running deploy collapse into exactly one follow-up deplo
   assert.equal((await done(next.id)).status, 'ok');
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(deploys.list(live).length, 2);
+});
+
+test('a rollback never destroys unpushed commits and stays on the branch it deployed', async () => {
+  const { live, deploys, done, deploy, push } = setup();
+  push({ 'a.txt': '2' });
+  const d = await deploy();
+  const rollback = async () => done((await deploys.rollback(d.id)).id);
+
+  g(live, 'commit', '--allow-empty', '-m', 'only here');
+  const local = g(live, 'rev-parse', 'HEAD');
+  const unpushed = await rollback();
+  assert.equal(unpushed.status, 'failed');
+  assert.match(unpushed.log, /unpushed/);
+  assert.equal(g(live, 'rev-parse', 'HEAD'), local);
+  g(live, 'reset', '--hard', 'origin/main');
+
+  g(live, 'checkout', '-b', 'other', '--track', 'origin/main');
+  assert.match((await rollback()).log, /ran on branch "main"/);
+  g(live, 'checkout', 'main');
+
+  g(live, 'branch', '--unset-upstream');
+  assert.match((await rollback()).log, /no upstream/);
+  g(live, 'branch', '--set-upstream-to', 'origin/main');
+
+  assert.equal((await rollback()).status, 'ok');
+  assert.equal((await rollback()).status, 'ok', 'a second rollback');
+  assert.equal((await deploy()).status, 'ok', 'a deploy after a rollback');
+  assert.equal(g(live, 'rev-parse', 'HEAD'), d.to);
+});
+
+test('an old database gets the branch column; running rows are failed only by recover()', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-deploy-'));
+  roots.push(root);
+  const file = path.join(root, 'd.db');
+  const old = new DatabaseSync(file);
+  t.after(() => old.close());
+  old.exec(`CREATE TABLE deployments (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, trigger TEXT NOT NULL,
+    from_commit TEXT, to_commit TEXT, status TEXT NOT NULL, log TEXT NOT NULL DEFAULT '', started INTEGER NOT NULL, ended INTEGER);
+    INSERT INTO deployments (project, trigger, status, started) VALUES ('p', 'manual', 'running', 1)`);
+  const deploys = createDeploys({ file } as Parameters<typeof createDeploys>[0]);
+  assert.equal(deploys.get(1)!.status, 'running', 'opening the database must not fail a live deploy');
+  assert.equal(old.prepare('SELECT branch FROM deployments').get()!.branch, null);
+  deploys.recover();
+  assert.equal(deploys.get(1)!.status, 'failed');
+});
+
+test('apps added by the pull are installed and built; a project gone after it fails the deploy', async () => {
+  const added = (p: Project) => ({ ...p, apps: [...p.apps, { id: 'b', name: 'api', path: path.join(p.path, 'api'), pm: 'npm', scripts: ['build'] }] }) as Project;
+  const one = setup('build', undefined, added);
+  one.push({ 'api/package.json': JSON.stringify({ name: 'api', version: '1.0.0', scripts: { build: 'node -e 0' } }) });
+  const d = await one.deploy();
+  assert.equal(d.status, 'ok', d.log);
+  assert.match(d.log, /Dependencies changed in api/);
+  assert.match(d.log, /Build api: npm run build/);
+
+  const gone = setup(undefined, undefined, () => undefined);
+  const lost = await gone.deploy();
+  assert.equal(lost.status, 'failed');
+  assert.match(lost.log, /no longer finds this project/);
+});
+
+test('composer files install only composer apps, JS files only JS apps', async () => {
+  const php = (p: Project) => ({ ...p, apps: [...p.apps,
+    { id: 'p', name: 'php', path: p.path, pm: 'composer', scripts: [] }, { id: 'q', name: 'bare', path: path.join(p.path, 'bare'), pm: 'composer', scripts: [] }] }) as Project;
+  const { deploy, push } = setup(undefined, undefined, php);
+  push({ 'package.json': JSON.stringify({ name: 'x', version: '1.0.1' }), 'bare/package.json': '{}' });
+  const js = await deploy();
+  assert.match(js.log, /Dependencies changed in app/);
+  assert.doesNotMatch(js.log, /composer install/);
+  // composer may be missing on this PC: only which installs were attempted matters.
+  push({ 'composer.json': '{}', 'bare/composer.lock': '{}' });
+  const composer = await deploy();
+  assert.match(composer.log, /Dependencies changed in php: composer install/);
+  assert.doesNotMatch(composer.log, /Dependencies changed in (app|bare)/);
+});
+
+test('the install leaves no lockfile dirty, even when it fails, and keeps the user\'s own', async () => {
+  const { live, deploy, push } = setup();
+  const pkg = (version: string, extra = {}) => JSON.stringify({ name: 'x', version, ...extra });
+  const clean = () => g(live, 'status', '--porcelain');
+  push({ 'package.json': pkg('1.0.1') });
+  assert.equal((await deploy()).status, 'ok');
+  assert.equal(clean(), '', 'a lockfile the install created is removed');
+
+  const stale = JSON.stringify({ name: 'x', version: '0.0.1', lockfileVersion: 3, requires: true, packages: { '': { name: 'x', version: '0.0.1' } } });
+  push({ 'package-lock.json': stale, 'package.json': pkg('1.0.2') });
+  assert.equal((await deploy()).status, 'ok');
+  assert.equal(clean(), '', 'a tracked lockfile the install rewrote is restored');
+
+  push({ 'package.json': pkg('1.0.3', { scripts: { postinstall: 'node -e "require(\'fs\').writeFileSync(\'yarn.lock\', \'x\');process.exit(1)"' } }) });
+  assert.equal((await deploy()).status, 'failed');
+  assert.equal(clean(), '', 'also after a failed install');
+
+  fs.writeFileSync(path.join(live, 'yarn.lock'), 'mine');
+  push({ 'package.json': pkg('1.0.4') });
+  assert.equal((await deploy()).status, 'ok');
+  assert.equal(fs.readFileSync(path.join(live, 'yarn.lock'), 'utf8'), 'mine');
+});
+
+test('code pulled outside Deploy is still installed by the next deploy', async () => {
+  const { root, live, deploy, push } = setup('build');
+  push({ 'a.txt': '2' });
+  assert.equal((await deploy()).status, 'ok');
+  push({ 'package.json': JSON.stringify({ name: 'x', version: '2.0.0', scripts: { build: 'node -e 0' } }) });
+  g(live, 'pull', '--ff-only');
+  const d = await deploy();
+  assert.match(d.log, /Dependencies changed in app/);
+  assert.match(d.log, /Build app/);
+  assert.match((await deploy()).log, /Already up to date/);
+
+  // The same when a deploy failed in between: its starting commit is already past the hand pull.
+  push({ 'package.json': JSON.stringify({ name: 'x', version: '3.0.0', scripts: { build: 'node -e 0' } }) });
+  g(live, 'pull', '--ff-only');
+  fs.renameSync(path.join(root, 'origin.git'), path.join(root, 'away.git'));
+  assert.equal((await deploy()).status, 'failed');
+  fs.renameSync(path.join(root, 'away.git'), path.join(root, 'origin.git'));
+  const after = await deploy();
+  assert.match(after.log, /Dependencies changed in app/);
+  assert.match(after.log, /Build app/);
 });
