@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  typecheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run test:modules
+      - if: runner.os != 'Windows'
+        run: npm run test:suite
+      # deploy and processes tests rely on SIGTERM and on a shell that starts within 1.5 s;
+      # with PowerShell some of them fail and the test process never exits.
+      - if: runner.os == 'Windows'
+        shell: bash
+        run: node --disable-warning=ExperimentalWarning --test $(ls tests/*.test.ts | grep -vE '/(deploy|processes)\.test\.ts$')
