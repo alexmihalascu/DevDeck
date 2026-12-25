@@ -106,7 +106,9 @@ test('an invalid MFA ticket counts as a failed attempt', () => {
 
 test('npm run reset works on DEVDECK_DATA_DIR and deletes the API tokens', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-reset-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  let after: ReturnType<typeof createAuth> | undefined;
+  // Close first: Windows cannot delete a database file that is still open.
+  t.after(() => { after?.close(); fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   const file = path.join(dir, 'devdeck.db');
   const user = `reset-${process.pid}`; // cannot match a real account should the data folder be ignored
   const auth = createAuth({ file });
@@ -119,8 +121,7 @@ test('npm run reset works on DEVDECK_DATA_DIR and deletes the API tokens', (t) =
   const out = execFileSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'auth.ts', '--reset', user, 'replacement-password'],
     { cwd: path.resolve(import.meta.dirname, '..'), env: { ...process.env, DEVDECK_DATA_DIR: dir }, encoding: 'utf8' });
   assert.match(out, /API tokens deleted/);
-  const after = createAuth({ file });
-  t.after(() => after.close());
+  after = createAuth({ file });
   assert.equal(after.tokenSession(`Bearer ${token}`), null);
   assert.ok('token' in after.login('127.0.0.1', user, 'replacement-password'));
 });
