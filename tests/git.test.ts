@@ -138,7 +138,9 @@ test('blank commit messages are rejected without staging the selection', async (
   assert.equal(run('diff', '--cached', '--name-only'), '');
 });
 
-test('missing Git on PATH fails without falling back to a project executable', (t) => {
+// findExe also looks in these folders on purpose, so an empty PATH does not hide a git installed there (macOS runners).
+const packagedGit = process.platform !== 'win32' && ['/usr/local/bin/git', '/opt/homebrew/bin/git'].some((f) => fs.existsSync(f));
+test('missing Git on PATH fails without falling back to a project executable', { skip: packagedGit && 'git is installed in a fallback folder' }, (t) => {
   const { dir } = repository(t);
   // A fresh process resolves GIT with its own PATH at module load time.
   const script = `
