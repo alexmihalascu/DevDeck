@@ -103,6 +103,8 @@ test('database name: empty values stay empty, other database engines are not MyS
   assert.equal(read('DB_DATABASE =  app\r\n'), 'app');
   assert.equal(read('DB_CONNECTION=sqlite\nDB_DATABASE=app\n'), null);
   assert.equal(read('DB_CONNECTION=mariadb\nDB_DATABASE=app\n'), 'app');
+  assert.equal(read('export DB_DATABASE=app\n'), 'app');
+  assert.equal(read('export DB_CONNECTION=pgsql\nexport DB_DATABASE=app\n'), null);
 });
 
 test('wrapper scripts and names cut to 15 characters are not foreign', () => {

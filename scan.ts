@@ -74,7 +74,7 @@ export function dbName(files: string[]): string | null {
       continue;
     }
     // [ \t] only: \s would run over the line break and read the next line as the value of an empty key.
-    const v = (k: string) => text.match(new RegExp(`^[ \\t]*${k}[ \\t]*=[ \\t]*["']?([^"'\\r\\n#]+)`, 'm'))?.[1]?.trim();
+    const v = (k: string) => text.match(new RegExp(`^[ \\t]*(?:export[ \\t]+)?${k}[ \\t]*=[ \\t]*["']?([^"'\\r\\n#]+)`, 'm'))?.[1]?.trim();
     const connection = v('DB_CONNECTION');
     if (connection && !/^(mysql|mariadb)$/i.test(connection)) return null; // sqlite, pgsql...: nothing for MySQL to serve
     const name = v('DB_DATABASE') || v('DB_NAME') || v('MYSQL_DATABASE') || v('DATABASE_URL')?.match(/^(?:mysql|mariadb)[^:]*:\/\/[^/]+\/([^?\s]+)/)?.[1];
