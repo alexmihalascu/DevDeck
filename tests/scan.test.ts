@@ -110,3 +110,20 @@ test('wrapper scripts and names cut to 15 characters are not foreign', () => {
   assert.equal(isForeign('/usr/bin/elasticsearch-server', 'elasticsearch-s'), false);
   assert.equal(isForeign('/usr/bin/elasticsearch-server', 'elasticsearch'), true);
 });
+
+test('the packageManager field picks the package manager, before lockfiles and for nested apps', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dd-scan-test-'));
+  t.after(() => { assert.equal(path.dirname(root), os.tmpdir()); fs.rmSync(root, { recursive: true, force: true }); });
+  const pms = (packageManager: unknown, lock?: string) => {
+    const dir = fs.mkdtempSync(path.join(root, 'p-'));
+    fs.mkdirSync(path.join(dir, 'api'));
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ packageManager }));
+    fs.writeFileSync(path.join(dir, 'api', 'package.json'), '{}');
+    if (lock) fs.writeFileSync(path.join(dir, lock), '');
+    return scanAll({ manual: [dir] })[0].apps.map((a) => a.pm);
+  };
+  assert.deepEqual(pms('pnpm@9.1.0'), ['pnpm', 'pnpm']);
+  assert.deepEqual(pms('yarn@4.5.0+sha224.abc', 'package-lock.json'), ['yarn', 'yarn']);
+  assert.deepEqual(pms(undefined, 'yarn.lock'), ['yarn', 'yarn']);
+  for (const bad of ['evil; rm@1', 'composer@2', 42, null]) assert.deepEqual(pms(bad), ['npm', 'npm'], String(bad));
+});
