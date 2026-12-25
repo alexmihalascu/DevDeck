@@ -7,7 +7,7 @@ import type { App, InstallState, PackageManager, Project } from './types.ts';
 const IGNORE = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'out', 'coverage', '.turbo', '.cache']);
 export const PMS: readonly PackageManager[] = ['npm', 'pnpm', 'yarn', 'bun', 'composer'];
 
-interface PackageJson { scripts?: Record<string, string>; dependencies?: Record<string, string>; devDependencies?: Record<string, string>; version?: string; workspaces?: unknown }
+interface PackageJson { scripts?: Record<string, string>; dependencies?: Record<string, string>; devDependencies?: Record<string, string>; version?: string; workspaces?: unknown; packageManager?: unknown }
 interface ComposerJson { scripts?: Record<string, string | string[]>; require?: Record<string, string>; 'require-dev'?: Record<string, string>; version?: string }
 
 const subdirs = (dir: string): string[] => {
@@ -104,8 +104,11 @@ function gitBranch(dir: string): string | null {
   } catch { return null; }
 }
 
+// Per folder, package.json "packageManager" ("pnpm@9.1.0", what Corepack enforces) wins over a lockfile.
 function detectPm(...dirs: string[]): PackageManager {
   for (const d of dirs) {
+    const declared = String(readPkg(d)?.packageManager ?? '').match(/^(npm|pnpm|yarn|bun)@/)?.[1];
+    if (declared) return declared as PackageManager;
     if (fs.existsSync(path.join(d, 'pnpm-lock.yaml'))) return 'pnpm';
     if (fs.existsSync(path.join(d, 'yarn.lock'))) return 'yarn';
     if (fs.existsSync(path.join(d, 'bun.lockb')) || fs.existsSync(path.join(d, 'bun.lock'))) return 'bun';
