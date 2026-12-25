@@ -89,6 +89,8 @@ export interface Deployment {
   log: string;
   started: number;
   ended: number | null;
+  /** Cancel was asked for and the deploy is still winding down. */
+  stopping?: boolean;
 }
 
 /** What the browser gets: no secrets. */

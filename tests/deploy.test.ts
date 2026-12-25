@@ -18,7 +18,7 @@ const roots: string[] = [];
 // Best effort: Windows keeps the open SQLite file locked until the process ends.
 after(() => { for (const r of roots) try { fs.rmSync(r, { recursive: true, force: true, maxRetries: 3 }); } catch {} });
 
-function setup(build?: string, restart = async () => 'Restarted.', rescan: (p: Project) => Project | undefined = (p) => p) {
+function setup(build?: string, restart: Parameters<typeof createDeploys>[0]['restart'] = async () => 'Restarted.', rescan: (p: Project) => Project | undefined = (p) => p, timeout?: number) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-deploy-'));
   roots.push(root);
   const origin = path.join(root, 'origin.git'), live = path.join(root, 'live'), dev = path.join(root, 'dev');
@@ -34,7 +34,7 @@ function setup(build?: string, restart = async () => 'Restarted.', rescan: (p: P
   const secrets: Record<string, string> = {};
   const deploys = createDeploys({
     file: path.join(root, 'd.db'), project: (id) => (id === live ? scanned : undefined), rescan: () => { scanned = rescan(project); },
-    buildScript: () => build, backup: async () => 'x.sql', restart, notify: (d) => ended.push(d), changed: () => {},
+    buildScript: () => build, backup: async () => 'x.sql', restart, timeout, notify: (d) => ended.push(d), changed: () => {},
     secrets: () => secrets, saveSecrets: () => {},
   });
   const done = async (id: number) => { for (let i = 0; i < 600 && deploys.get(id)!.status === 'running'; i++) await new Promise((r) => setTimeout(r, 50)); return deploys.get(id)!; };
@@ -290,4 +290,90 @@ test('code pulled outside Deploy is still installed by the next deploy', async (
   const after = await deploy();
   assert.match(after.log, /Dependencies changed in app/);
   assert.match(after.log, /Build app/);
+});
+
+const until = async (what: () => unknown) => { for (let i = 0; i < 300 && !what(); i++) await new Promise((r) => setTimeout(r, 50)); assert.ok(what(), 'timed out waiting'); };
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+/** A postinstall that leaves a lockfile and a grandchild that ignores SIGTERM, then never ends, unless ../quick exists. */
+const HANG = `const fs = require('fs'), cp = require('child_process');
+if (!fs.existsSync('../quick')) {
+  fs.writeFileSync('yarn.lock', 'x');
+  const c = cp.spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); require('fs').writeFileSync('../pid', String(process.pid)); setInterval(() => {}, 1000)"], { stdio: 'inherit' });
+  setInterval(() => {}, 1000);
+}`;
+const hanging = { 'hang.js': HANG, 'package.json': JSON.stringify({ name: 'x', version: '1.0.1', scripts: { postinstall: 'node hang.js' } }) };
+
+test('cancel kills the whole install tree, leaves the tree clean, runs a queued push, and the next deploy installs', async () => {
+  const { root, live, deploys, ended, done, deploy, push } = setup();
+  push(hanging);
+  const running = await deploys.start(live, 'manual');
+  const pidFile = path.join(root, 'pid');
+  await until(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8'));
+  const grandchild = Number(fs.readFileSync(pidFile, 'utf8'));
+  await deploys.start(live, 'webhook'); // queued
+  fs.writeFileSync(path.join(root, 'quick'), ''); // only the queued deploy sees it
+  assert.equal(deploys.cancel(running.id, 'ann').stopping, true);
+  deploys.cancel(running.id, 'bob'); // harmless
+  const d = await done(running.id);
+  assert.equal(d.status, 'failed', d.log);
+  assert.match(d.log, /Stopping: cancel requested by ann/);
+  assert.match(d.log, /Cancelled by ann\./);
+  assert.doesNotMatch(d.log, /bob|Restarted/);
+  assert.equal(d.stopping, undefined);
+  assert.equal(alive(grandchild), false, 'the grandchild is gone');
+  assert.equal(ended[0].status, 'failed');
+  assert.throws(() => deploys.cancel(d.id, 'ann'), /not running/);
+  assert.throws(() => deploys.cancel(999, 'ann'), /Unknown deploy/);
+  await until(() => deploys.list(live)[0].trigger === 'webhook');
+  const next = await done(deploys.list(live)[0].id);
+  assert.equal(next.status, 'ok', next.log);
+  assert.match(next.log, /Dependencies changed in app/, 'what was skipped is installed');
+  assert.equal(g(live, 'status', '--porcelain'), '');
+  assert.equal(deploys.get(d.id)!.log, d.log, 'the finished row never changed');
+  assert.equal((await deploy()).status, 'ok');
+});
+
+test('the time limit of an install kills the whole tree too', async () => {
+  const { root, live, deploy, push } = setup(undefined, undefined, undefined, 3000);
+  push(hanging);
+  const d = await deploy();
+  assert.equal(d.status, 'failed');
+  assert.match(d.log, /npm install took longer than 3 s/);
+  assert.equal(alive(Number(fs.readFileSync(path.join(root, 'pid'), 'utf8'))), false);
+  assert.equal(g(live, 'status', '--porcelain'), '');
+});
+
+test('cancel during the health check ends the wait and fails the deploy', async () => {
+  const { live, deploys, done } = setup(undefined, (_id, log, signal) => new Promise((_resolve, reject) => {
+    log('Health check: waiting');
+    signal.addEventListener('abort', () => reject(signal.reason));
+  }));
+  const { id } = await deploys.start(live, 'manual');
+  await until(() => /Health check/.test(deploys.get(id)!.log));
+  deploys.cancel(id, 'ann');
+  const d = await done(id);
+  assert.equal(d.status, 'failed');
+  assert.match(d.log, /Cancelled by ann\./);
+});
+
+test('a script that crashes after the restart fails the deploy, and the next one builds again', async (t) => {
+  process.env.DEVDECK_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-deploy-'));
+  roots.push(process.env.DEVDECK_DATA_DIR);
+  const { config } = await import('../core.ts');
+  const { restartProject, handle, terms } = await import('../processes.ts');
+  const timings = { settle: 1500, port: 2500, poll: 100, install: 20_000 };
+  const { live, deploys, deploy, push, ended } = setup('build', (_id, log, signal) => restartProject('p', log, signal, timings));
+  config.services = [];
+  config.projects = [{ id: 'p', name: 'P', path: live, db: null, apps: [{ id: 'a', name: 'app', path: live, pm: 'npm', autostart: 'dev', install: 'ok' }] }] as unknown as Project[];
+  t.after(() => handle({ t: 'stopAll', projectId: 'p' }));
+  push({ 'package.json': JSON.stringify({ name: 'x', version: '1.0.0', scripts: { build: 'node -e 0', dev: 'node -e "console.log(\'BOOM\'); process.exit(2)"' } }) });
+  const d = await deploy();
+  assert.equal(d.status, 'failed', d.log);
+  assert.match(d.log, /"app : dev" exited with code 2[\s\S]*BOOM/);
+  assert.equal(ended.at(-1)!.status, 'failed');
+  assert.equal(deploys.list(live).length, 1, 'no automatic rollback');
+  assert.equal(g(live, 'rev-parse', 'HEAD'), d.to);
+  for (const id of terms.keys()) await handle({ t: 'close', id });
+  const again = await deploy();
+  assert.match(again.log, /Build app/);
 });

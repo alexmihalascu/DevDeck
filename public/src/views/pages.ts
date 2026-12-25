@@ -106,8 +106,9 @@ function deploysBlock(p: Project): string {
       <span class="tag ${DEPLOY_TAG[d.status]}">${d.status}</span>
       <span class="req-label">${esc(d.trigger)} <span class="mono muted">${short(d.from)}${d.to && d.to !== d.from ? ` → ${short(d.to)}` : ''}</span></span>
       <span class="req-detail">${new Date(d.started).toLocaleString()}${d.ended ? `, ${fmtDur(d.ended - d.started)}` : ''}
+        ${d.status === 'running' && d.log ? `<div class="deploy-now muted">${esc(d.log.trimEnd().split('\n').pop()!)}</div>` : ''}
         <details><summary>Log</summary><pre class="mono small">${esc(d.log)}</pre></details></span>
-      <span class="req-actions">${d.from && d.status !== 'running' ? `<button class="btn sm" data-act="deploy-rollback" data-did="${d.id}" title="Back to ${short(d.from)}"><i class="ph ph-arrow-counter-clockwise"></i>Roll back</button>` : ''}</span>
+      <span class="req-actions">${d.status === 'running' ? `<button class="btn sm" data-act="deploy-cancel" data-did="${d.id}" ${d.stopping ? 'disabled' : ''}><i class="ph ph-x-circle"></i>${d.stopping ? 'Stopping...' : 'Cancel'}</button>` : d.from ? `<button class="btn sm" data-act="deploy-rollback" data-did="${d.id}" title="Back to ${short(d.from)}"><i class="ph ph-arrow-counter-clockwise"></i>Roll back</button>` : ''}</span>
     </div>`).join('')}
   </section>`;
 }

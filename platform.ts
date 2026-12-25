@@ -152,6 +152,8 @@ const signalAll = (pid: number, all: number[], sig: NodeJS.Signals) => {
   for (const k of [...all].reverse()) try { process.kill(k, sig); } catch {} // children that left the group (shell job control)
   try { process.kill(pid, sig); } catch {}
 };
+/** Process trees outside the terminals (a deploy's install or build): shutdown kills them too. */
+export const jobPids = new Set<number>();
 /** Windows: taskkill /T /F. POSIX: SIGTERM to the group and every descendant, SIGKILL after a grace period. */
 export function killTree(pid: number, done?: () => void) {
   if (!Number.isInteger(pid) || pid <= 1) return;

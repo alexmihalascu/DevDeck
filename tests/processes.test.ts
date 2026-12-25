@@ -4,6 +4,7 @@ import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
 import { syncBuiltinESMExports } from 'node:module';
 import type { TestContext } from 'node:test';
 import pty from '@lydell/node-pty';
@@ -298,4 +299,135 @@ test('shutdown sends SIGTERM to every tree, waits once, then kills what is left'
   for (const n of names) assert.ok(fs.existsSync(file(`${n}.term`)), `${n} got SIGTERM`);
   await new Promise((r) => setTimeout(r, 300));
   for (const pid of running) assert.throws(() => process.kill(pid, 0), `${pid} is gone`);
+});
+
+// ---------- health check after a deploy, with real processes ----------
+const TIMINGS = { settle: 1500, port: 2500, poll: 100, install: 20_000 };
+/** `npm run dev` runs app.js, which does what the file `mode` says when it starts. */
+const APP = `const fs = require('fs'), net = require('net');
+const mode = fs.readFileSync('mode', 'utf8');
+const url = (p) => console.log('\\x1b[32mLocal:\\x1b[0m http://localhost:' + p + '/');
+const stay = () => setInterval(() => {}, 1000);
+if (mode === 'old') { process.on('SIGTERM', () => { console.log('OLD OUTPUT'); setTimeout(() => process.exit(7), 700); }); url(11); stay(); }
+if (mode === 'serve') { const s = net.createServer().listen(0, '127.0.0.1', () => url(s.address().port)); }
+if (mode === 'silent') { url(11); stay(); }
+if (mode.startsWith('foreign ')) { url(mode.slice(8)); stay(); }
+if (mode === 'portless') stay();
+if (mode === 'conflict') { console.log('Error: listen EADDRINUSE: address already in use :::4123'); stay(); }
+if (mode === 'crash') { console.log('\\x1b[31mBOOM\\x1b[0m'); process.exit(3); }`;
+
+async function app(t: TestContext) {
+  const original = { services: config.services, projects: config.projects };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devdeck-health-'));
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ scripts: { dev: 'node app.js' } }));
+  fs.writeFileSync(path.join(dir, 'app.js'), APP);
+  config.services = [];
+  config.projects = [{ id: 'h', name: 'H', path: dir, db: null, apps: [{ id: 'h', name: 'web', path: dir, pm: 'npm', autostart: 'dev', install: 'ok' }] }] as unknown as Project[];
+  t.after(async () => {
+    await handle({ t: 'stopAll', projectId: 'h' });
+    for (let i = 0; i < 100 && [...terms.values()].some((r) => r.pty); i++) await new Promise((r) => setTimeout(r, 50));
+    terms.clear(); Object.assign(config, original); fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const mode = (m: string) => fs.writeFileSync(path.join(dir, 'mode'), m);
+  const log: string[] = [];
+  const restart = (signal?: AbortSignal, timings = TIMINGS) => processes.restartProject('h', (l) => log.push(l), signal, timings);
+  const rec = () => [...terms.values()][0];
+  const printed = async (re: RegExp) => { for (let i = 0; i < 200 && !re.test(rec()?.buf || ''); i++) await new Promise((r) => setTimeout(r, 50)); assert.match(rec().buf, re); };
+  return { mode, log, restart, rec, printed };
+}
+
+test('health: a crash fails with the output of that run only; the old run\'s exit, port and output are not the new one\'s', async (t) => {
+  const { mode, log, restart, rec, printed } = await app(t);
+  mode('old');
+  await handle({ t: 'spawn', appId: 'h', script: 'dev' });
+  await printed(/localhost:11/);
+  mode('serve');
+  await restart();
+  assert.match(log.join('\n'), /is up on port \d{2,}/);
+  assert.match(rec().buf, /OLD OUTPUT/);
+  mode('crash');
+  await assert.rejects(restart(), (e: Error) => {
+    assert.match(e.message, /^"web : dev" exited with code 3\.\nOutput of this run:\n[\s\S]*BOOM/);
+    assert.doesNotMatch(e.message, /OLD OUTPUT|Local:|\x1b/);
+    return true;
+  });
+});
+
+test('health: a port must answer and belong to the script; no port means staying up', async (t) => {
+  const { mode, log, restart } = await app(t);
+  mode('portless');
+  await restart(); // nothing was running: the auto-start script
+  assert.match(log.join('\n'), /still running/);
+  mode('silent');
+  await assert.rejects(restart(), /announced port 11, but nothing answers/);
+  const other = net.createServer();
+  await new Promise<void>((r) => other.listen(0, '127.0.0.1', r));
+  t.after(() => other.close());
+  mode(`foreign ${(other.address() as net.AddressInfo).port}`);
+  await restart(); // docker compose and self-daemonizing servers answer from outside the script's tree
+  assert.match(log.join('\n'), /is answered by .*, not by the script itself/);
+  mode('conflict'); // stays alive without listening, as a file watcher does
+  await assert.rejects(restart(), /cannot listen: port 4123 is already in use/);
+});
+
+test('health: what the user stops or closes is not a failure; cancel ends the wait and leaves the script running', async (t) => {
+  const { mode, log, restart, rec, printed } = await app(t);
+  const slow = { ...TIMINGS, settle: 30_000 };
+  mode('serve');
+  await handle({ t: 'spawn', appId: 'h', script: 'dev' });
+  await printed(/localhost/);
+  mode('portless');
+  const newRun = async (run: number) => { for (let i = 0; i < 200 && !(rec().run === run && rec().status === 'running'); i++) await new Promise((r) => setTimeout(r, 25)); };
+  const stopped = restart(undefined, slow);
+  await newRun(2);
+  await handle({ t: 'kill', id: rec().id });
+  await stopped;
+  assert.match(log.join('\n'), /was stopped during the health check/);
+
+  await handle({ t: 'restart', id: rec().id });
+  await newRun(3);
+  const cancel = new AbortController();
+  const waiting = restart(cancel.signal, slow);
+  await newRun(4);
+  cancel.abort('ann');
+  await assert.rejects(waiting);
+  assert.equal(rec().status, 'running');
+  assert.equal(rec().killed, false);
+
+  const closing = restart(undefined, slow);
+  await newRun(5);
+  await handle({ t: 'close', id: rec().id });
+  await closing;
+  assert.match(log.join('\n'), /was closed during the health check/);
+});
+
+test('health: an install that precedes the script is waited for, and its failure fails the check', async (t) => {
+  const { mode, log, restart } = await app(t);
+  const dir = config.projects[0].path;
+  mode('portless');
+  const pkg = (extra: object) => fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ scripts: { dev: 'node app.js', ...extra } }));
+  config.projects[0].apps[0].install = 'missing';
+  Object.assign(process.env, { npm_config_audit: 'false', npm_config_fund: 'false', npm_config_update_notifier: 'false' });
+  pkg({ postinstall: 'node -e "process.exit(1)"' });
+  await assert.rejects(restart(), /"web : install" exited with code/);
+  pkg({});
+  await restart();
+  assert.match(log.join('\n'), /"web : dev" is still running/);
+});
+
+test("health: the check waits for the old run to go down, and its late exit and output are not the new one's", async (t) => {
+  const { datas, exits, dir } = fakes(t);
+  config.services = [];
+  config.projects = [projectOf(dir, 'ok')];
+  await handle({ t: 'spawn', appId: 'a', script: 'dev' });
+  const log: string[] = [];
+  const waiting = processes.restartProject('p', (l) => log.push(l), undefined, { settle: 100, port: 1000, poll: 20, install: 1000 });
+  await new Promise((r) => setTimeout(r, 200)); // the old process takes its time
+  exits[0]({ exitCode: 7 });
+  datas[0]('OLD http://localhost:11/\n');
+  await waiting;
+  assert.match(log.join('\n'), /is still running/);
+  assert.doesNotMatch(log.join('\n'), /was (restarted|stopped)/);
+  const rec = [...terms.values()][0];
+  assert.deepEqual([rec.port, rec.out], [null, '']);
 });

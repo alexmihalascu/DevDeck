@@ -641,6 +641,7 @@ dialog.settings-modal[open] { display: flex; animation: settle .18s ease-out; }
 .deploys .req-row > .tag { justify-self: start; }
 .deploys .req-detail { overflow: visible; white-space: normal; min-width: 0; }
 .deploys pre { max-height: 320px; overflow: auto; }
+.deploys .deploy-now { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .app-top .good { color: var(--good); font-size: 18px; } .app-top .bad { color: var(--bad); font-size: 18px; }
 .center { justify-self: center; }
 /* hero numbers: proportional system sans, never wrap */

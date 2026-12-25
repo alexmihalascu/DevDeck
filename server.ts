@@ -537,6 +537,7 @@ const api: Record<string, Route> = {
   'POST /api/deploy/list': ({ projectId }) => ({ items: deploys.list(str(projectId)) }),
   'POST /api/deploy/start': ({ projectId }) => deploys.start(str(projectId), 'manual'),
   'POST /api/deploy/rollback': ({ id }) => deploys.rollback(Number(id)),
+  'POST /api/deploy/cancel': ({ id }, { session }) => deploys.cancel(Number(id), (session as Session).user),
   // The webhook address and its secret: host PC only, the secret lets whoever holds it trigger deploys.
   'POST /api/deploy/hook': ({ projectId, rotate }) => {
     const id = str(projectId);
@@ -615,7 +616,7 @@ const LOCAL_ONLY = new Set(['POST /api/pick-folder', 'POST /api/open', 'POST /ap
 // Anything that runs commands (shell terminals, service commands, phpMyAdmin) is refused from another machine unless the host allows it.
 const REMOTE_SHELL = new Set(['POST /api/services', 'POST /api/services/remove', 'POST /api/services/detect-xampp', 'POST /api/deploy/clone']);
 // Routes an API token may call (scripts, CI): deploys only, never terminals or files.
-const TOKEN_ROUTES = new Set(['POST /api/deploy/list', 'POST /api/deploy/start', 'POST /api/deploy/rollback']);
+const TOKEN_ROUTES = new Set(['POST /api/deploy/list', 'POST /api/deploy/start', 'POST /api/deploy/rollback', 'POST /api/deploy/cancel']);
 // POST routes that only read: not worth a line in the audit log.
 const READS = new Set(['POST /api/deploy/list', 'POST /api/tokens', 'POST /api/log', 'POST /api/docker/logs', 'POST /api/env/read', 'POST /api/db/list',
   'POST /api/requirements', 'POST /api/git/status', 'POST /api/git/diff', 'POST /api/git/show', 'POST /api/pick-folder']);

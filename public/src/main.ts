@@ -184,6 +184,14 @@ const actions: Record<string, Handler> = {
     await api('POST', '/api/deploy/rollback', { id });
     await loadDeploys(pid, true);
   },
+  'deploy-cancel': async (b) => {
+    const pid = state.selected!;
+    const id = Number(b.dataset.did);
+    if (!await ask({ title: 'Cancel this deploy?', text: 'Stops the running install or build, or the health check. A git step or database backup under way finishes first. An app that was already restarted keeps running.', ok: 'Cancel deploy', danger: true })) return;
+    (b as HTMLButtonElement).disabled = true; // one request per click; the reload below draws the real state
+    try { await api('POST', '/api/deploy/cancel', { id }); }
+    finally { await loadDeploys(pid, true); }
+  },
   'deploy-hook': async () => {
     const h = await api<{ secret: string; urls: string[] }>('POST', '/api/deploy/hook', { projectId: state.selected });
     await ask({ title: 'Deploy on every push', ok: 'Done', text: `GitHub: Settings, Webhooks, Add webhook. Content type application/json, event "Just the push event".\nPayload URL (reachable from the sender, e.g. over a tunnel): ${h.urls[0] || '(no network address found)'}\nSecret: ${h.secret}` });

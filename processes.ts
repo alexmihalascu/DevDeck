@@ -5,7 +5,7 @@ import pty, { type IPty } from '@lydell/node-pty';
 import { readScripts, runCmd, installState, PMS, isForeign, exeName, sameProgram } from './scan.ts';
 import {
   shellSpec, quoteArg, runShell, runShellSync, killTree as killProcessTree, killTreesSync, listeningPids, processInfo, processTable,
-  findExe, dockerFallback, openTerminal,
+  findExe, dockerFallback, openTerminal, jobPids,
 } from './platform.ts';
 import { config, save, findApp, broadcast, clients, isDir, ROOT } from './core.ts';
 import type { ClientMsg, DockerContainer, Project, DockerState, Health, History, Machine, PackageManager, PortOwner, Stats, TermMeta } from './types.ts';
@@ -43,6 +43,14 @@ interface Term {
   cols?: number;
   rows?: number;
   forceKill?: NodeJS.Timeout;
+  /** Counts the processes this terminal has had, so a wait can tell a new run from the one before it. */
+  run?: number;
+  /** Output of the current run only (the tail of it). */
+  out?: string;
+  /** Signal that ended the run, 0 when it exited by itself. */
+  signal?: number;
+  /** Why the last restart could not start a process. */
+  error?: string;
 }
 
 export const terms = new Map<string, Term>();
@@ -68,6 +76,8 @@ function startPty(rec: Term) {
     env: { ...process.env, FORCE_COLOR: '1' },
   });
   Object.assign(rec, { pty: p, status: 'running', code: null, port: rec.fixedPort || null, killed: false, startedAt: Date.now(), endedAt: null, conflict: null });
+  const run = rec.run = (rec.run || 0) + 1;
+  Object.assign(rec, { out: '', signal: 0, error: undefined });
   // Only inspect output from this run: the old buffer may still contain the previous run's URL/port.
   let fresh = '';
   // The number was the last thing printed: it is recorded, but the next chunk may still add digits to it.
@@ -75,6 +85,8 @@ function startPty(rec: Term) {
   p.onData((data) => {
     rec.buf = (rec.buf + data).slice(-BUF_LIMIT);
     broadcast({ t: 'output', id: rec.id, data });
+    if (rec.run !== run) return; // late output of a replaced run says nothing about the new one
+    rec.out = ((rec.out || '') + data).slice(-4000);
     if (!rec.port || !rec.conflict || portOpen || conflictOpen) {
       fresh = (fresh + data).slice(-4000);
       const tail = stripAnsi(fresh).replace(CUT_ESCAPE_RE, '');
@@ -92,10 +104,10 @@ function startPty(rec: Term) {
       }
     }
   });
-  p.onExit(({ exitCode }) => {
+  p.onExit(({ exitCode, signal }) => {
     if (rec.pty !== p) return; // stale exit from a pty that was already replaced
     clearTimeout(rec.forceKill);
-    Object.assign(rec, { pty: null, status: 'exited', code: exitCode, endedAt: Date.now(), port: null });
+    Object.assign(rec, { pty: null, status: 'exited', code: exitCode, signal: signal || 0, endedAt: Date.now(), port: null });
     if (rec.closing) {
       rec.then = undefined;
       terms.delete(rec.id);
@@ -108,7 +120,7 @@ function startPty(rec: Term) {
       rec.buf += line;
       broadcast({ t: 'output', id: rec.id, data: line });
       try { if (rec.serviceId) startService(rec.serviceId); else startPty(rec); }
-      catch (e) { broadcast({ t: 'error', message: (e as Error).message }); }
+      catch (e) { rec.error = (e as Error).message; broadcast({ t: 'error', message: rec.error }); }
     }
     // A restarted install is running again: its follow-up waits for that run to finish.
     if (rec.install && !rec.pty) {
@@ -160,7 +172,8 @@ function spawnTerm(appId: string, script: string | null) {
     title: `${app.name}${script ? ` : ${script}` : ' : shell'}`,
   };
   terms.set(rec.id, rec);
-  try { startPty(rec); } catch (e) { terms.delete(rec.id); throw e; } // e.g. missing cwd: no ghost tab
+  try { startPty(rec); } // e.g. missing cwd: no ghost tab
+  catch (e) { terms.delete(rec.id); throw new Error(`"${rec.title}" could not start: ${(e as Error).message}`); }
 }
 
 // XAMPP's stop command is mysqladmin, which needs the password set in Devdeck: via the environment, never argv.
@@ -231,7 +244,7 @@ export function killAll() {
   const running = [...terms.values()].filter((r) => r.pty);
   // Services like MySQL get their graceful stop command first, so shutdown never corrupts data.
   for (const rec of running) if (rec.stopCmd) try { runShellSync(rec.stopCmd, { cwd: rec.cwd, timeout: 10000, ...stopEnv(rec.serviceId) }); } catch {}
-  killTreesSync(running.map((r) => r.pty!.pid));
+  killTreesSync([...running.map((r) => r.pty!.pid), ...jobPids]); // jobPids: a deploy's install or build
 }
 
 /** Project "Start all": its services first (waiting for their ports), then its starred scripts. */
@@ -300,17 +313,129 @@ export async function startAll(projectId: string) {
   }
 }
 
-/** After a deploy: restart the project's running scripts on the new code; if none were running, start its auto-start scripts. */
-export async function restartProject(projectId: string): Promise<string> {
+// ---------- health check after a deploy ----------
+export interface HealthTimings { settle: number; port: number; poll: number; install: number }
+export const HEALTH: HealthTimings = { settle: 10_000, port: 60_000, poll: 500, install: 600_000 };
+
+/** One script a deploy (re)started. `run` is the process of `rec` that has to prove itself. */
+interface Watch { rec: Term; run: number; appId: string; script: string; port?: number; portSince?: number; ok?: boolean }
+
+/** Is `pid` the process `root` or one of its descendants? */
+function within(pid: number, root: number, procs: Map<number, { ppid: number }>) {
+  const seen = new Set<number>();
+  for (let p = pid; p > 1 && !seen.has(p); p = procs.get(p)?.ppid ?? 0) {
+    if (p === root) return true;
+    seen.add(p);
+  }
+  return false;
+}
+
+/**
+ * Wait until every watched script is up. Throws for the first one that crashes, cannot start or never answers.
+ * What the user stops, restarts or closes meanwhile is dropped from the check: that is not a failed deploy.
+ */
+async function watchHealth(list: Watch[], before: Map<string, number>, log: (line: string) => void, signal: AbortSignal | undefined, t: HealthTimings) {
+  const failed = (w: Watch, what: string) => {
+    const out = stripAnsi(w.rec.out || '').replace(/\r+\n/g, '\n').replace(/\r/g, '\n').trim().slice(-2000);
+    return new Error(`"${w.rec.title}" ${what}${out ? `\nOutput of this run:\n${out}` : ''}`);
+  };
+  const started = Date.now();
+  while (list.some((w) => !w.ok)) {
+    await new Promise((r) => setTimeout(r, t.poll));
+    signal?.throwIfAborted();
+    let procs = new Map<number, { ppid: number }>();
+    if (list.some((w) => !w.ok && w.rec.port)) {
+      await checkHealth();
+      if (list.some((w) => !w.ok && w.rec.port && health[w.rec.port])) procs = await processTable();
+      signal?.throwIfAborted();
+    }
+    // No await from here on: what is read about a terminal belongs to one moment.
+    for (const w of [...list]) {
+      const r = w.rec;
+      const drop = (how: string) => {
+        list.splice(list.indexOf(w), 1);
+        if (!w.ok) log(`"${r.title}" was ${how} during the health check, so it was not checked.`);
+      };
+      if (terms.get(r.id) !== r || r.closing) { drop('closed'); continue; }
+      if ((r.run || 0) > w.run) { drop('restarted'); continue; }
+      if ((r.run || 0) < w.run) { // the old process is still going down
+        if (r.error) throw new Error(`"${r.title}" could not start: ${r.error}`);
+        if (!r.pty && !r.restart) drop('stopped');
+        continue;
+      }
+      if (r.killed) { drop(r.restart ? 'restarted' : 'stopped'); continue; }
+      if (r.status !== 'running') {
+        if (r.code || r.signal) {
+          const how = r.signal ? `was ended by signal ${r.signal}` : `exited with code ${r.code}`;
+          throw failed(w, r.conflict ? `${how}: port ${r.conflict} is already in use.` : `${how}.`);
+        }
+        if (r.install) {
+          // The install's exit has already started the script, unless the dependencies are still not there.
+          const next = [...terms.values()].find((x) => x.appId === w.appId && x.script === w.script && (x.run || 0) > (before.get(x.id) || 0));
+          if (!next) throw failed(w, `finished, but "${w.script}" could not be started after it.`);
+          list[list.indexOf(w)] = { rec: next, run: next.run!, appId: w.appId, script: w.script };
+        } else if (!w.ok) { w.ok = true; log(`"${r.title}" finished.`); }
+        continue;
+      }
+      if (w.ok) continue;
+      if (r.install) {
+        if (Date.now() - started > t.install) throw failed(w, 'is still installing. Gave up waiting.');
+      } else if (r.port) {
+        if (w.port !== r.port) { w.port = r.port; w.portSince = Date.now(); }
+        const owner = health[r.port];
+        if (owner && within(owner.pid, r.pty!.pid, procs)) { w.ok = true; log(`"${r.title}" is up on port ${r.port}.`); }
+        else if (owner && r.conflict === r.port) throw failed(w, `cannot listen: port ${r.port} is already in use.`);
+        // Answered by a process outside this tree (docker compose, a server that daemonizes itself): fine while the script lives on.
+        else if (owner && Date.now() - w.portSince! >= t.settle) { w.ok = true; log(`"${r.title}" is still running; port ${r.port} is answered by ${owner.name || 'another process'}, not by the script itself.`); }
+        else if (!owner && Date.now() - w.portSince! > t.port) throw failed(w, `announced port ${r.port}, but nothing answers there after ${Math.round(t.port / 1000)} s.`);
+      } else if (Date.now() - r.startedAt! >= t.settle) {
+        // No port of its own to fall back on (a dev server that moved to another port would have announced it).
+        if (r.conflict) throw failed(w, `cannot listen: port ${r.conflict} is already in use.`);
+        w.ok = true;
+        log(`"${r.title}" is still running.`);
+      }
+    }
+  }
+}
+
+/**
+ * After a deploy: restart the project's running scripts on the new code; if none were running, start its auto-start scripts.
+ * Then wait until they are up. Throws when one fails; `signal` ends the wait and leaves the scripts running.
+ */
+export async function restartProject(projectId: string, log: (line: string) => void = () => {}, signal?: AbortSignal, timings: HealthTimings = HEALTH): Promise<string> {
+  const before = new Map([...terms.values()].map((r) => [r.id, r.run || 0]));
   const running = [...terms.values()].filter((r) => r.projectId === projectId && r.status === 'running' && !r.install && !r.serviceId && r.script);
-  if (!running.length) {
+  const watch: Watch[] = [];
+  if (running.length) {
+    for (const r of running) {
+      watch.push({ rec: r, run: (r.run || 0) + 1, appId: r.appId!, script: r.script! });
+      await handle({ t: 'restart', id: r.id });
+    }
+    log(`Restarted ${running.length} running script${running.length > 1 ? 's' : ''}.`);
+  } else {
     const p = config.projects.find((x) => x.id === projectId);
     if (!p?.apps.some((a) => a.autostart)) return 'Nothing was running and no script is set to auto-start.';
-    await startAll(projectId);
-    return 'Started the auto-start scripts.';
+    const stopped = stops.get(projectId);
+    // Cancel ends the wait, also while the start still waits for a service; the start itself goes on.
+    let onAbort = () => {};
+    const aborted = new Promise<never>((_, reject) => { onAbort = () => reject(signal!.reason); signal?.addEventListener('abort', onAbort); });
+    try { signal?.throwIfAborted(); await Promise.race([startAll(projectId), aborted]); }
+    finally { signal?.removeEventListener('abort', onAbort); }
+    if (stops.get(projectId) !== stopped) return 'The project was stopped while its scripts were starting; nothing to check.';
+    log('Started the auto-start scripts.');
+    for (const a of p.apps) {
+      if (!a.autostart) continue;
+      const mine = [...terms.values()].filter((r) => r.appId === a.id && r.status === 'running');
+      const rec = mine.find((r) => r.script === a.autostart) || mine.find((r) => r.install);
+      // A script that already ended (crashed at once) is found by its new run.
+      const ended = rec || [...terms.values()].find((r) => r.appId === a.id && r.script === a.autostart && (r.run || 0) > (before.get(r.id) || 0));
+      if (!ended) throw new Error(`"${a.name} : ${a.autostart}" could not be started. Is the script still in package.json?`);
+      watch.push({ rec: ended, run: ended.run!, appId: a.id, script: a.autostart });
+    }
   }
-  for (const r of running) await handle({ t: 'restart', id: r.id });
-  return `Restarted ${running.length} running script${running.length > 1 ? 's' : ''}.`;
+  log(`Health check: waiting for ${watch.map((w) => `"${w.rec.title}"`).join(', ')}...`);
+  await watchHealth(watch, before, log, signal, timings);
+  return 'Health check done.';
 }
 
 export interface HandleOpts { allowServices?: boolean }

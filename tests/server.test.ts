@@ -230,6 +230,8 @@ test('API tokens reach deploy routes only; every change lands in the audit log w
   assert.equal((await script('/api/deploy/list', 'POST')).status, 200);
   assert.equal((await script('/api/deploy/list', 'POST', 'Bearer ddt_' + '0'.repeat(48))).status, 401);
   assert.equal((await script('/api/deploy/start', 'POST')).status, 400); // unknown project: reaches the route, not blocked
+  assert.equal((await script('/api/deploy/cancel', 'POST')).status, 404); // reaches the route: no such deploy
+  assert.equal((await request('/api/deploy/cancel', 'POST', { id: 1 }, { cookie: '' })).status, 401);
   assert.equal((await script('/api/config', 'GET')).status, 401);        // not on the token list
   assert.equal((await script('/api/services', 'POST')).status, 403);      // no cookie, no Origin: the browser rules apply
   const listed = await (await request('/api/tokens', 'POST', {})).json();
@@ -241,6 +243,7 @@ test('API tokens reach deploy routes only; every change lands in the audit log w
   assert.equal((await request('/api/login', 'POST', { user: 'reviewer', password: 'not-the-password' })).status, 401);
   const log = JSON.stringify((await (await request('/api/audit')).json()).items);
   assert.ok(log.includes('/api/tokens/create'));
+  assert.ok(log.includes('/api/deploy/cancel failed'));
   assert.ok(log.includes('/api/deploy/start') && log.includes('reviewer (token)'));
   assert.ok(log.includes('/api/login failed'));
   assert.ok(!log.includes('another-password') && !log.includes('fixture-secret') && !log.includes('not-the-password'));
